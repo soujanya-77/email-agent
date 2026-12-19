@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#F3EEE4">
+  <title>InboxPilot · Email triage &amp; daily digest</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- Inline icon sprite (kept out of the accessibility tree) -->
+  <svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true" focusable="false">
+    <symbol id="i-plane" viewBox="0 0 24 24"><path d="M21.5 3.2 2.6 10.6c-.9.4-.8 1.7.1 2l4.7 1.5 1.7 5.2c.3.9 1.5 1 2 .2l2.4-3.4 4.5 3.3c.8.6 1.9.1 2.1-.8l3-13.6c.2-1.1-.8-2-1.6-1.8Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m7.4 14.1 11-8.2-6.7 9.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.8v14.4a.8.8 0 0 0 1.2.7l11.3-7.2a.8.8 0 0 0 0-1.4L8.2 4.1A.8.8 0 0 0 7 4.8Z" fill="currentColor"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8m0-4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16m0 4v-4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3.5 9.8h17M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M8 13.6h2.2M13.8 13.6H16M8 17h2.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.6 4.4 4.4L19 6.8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4.2L19.4 8.8a2.2 2.2 0 0 0 0-3.1l-1.1-1.1a2.2 2.2 0 0 0-3.1 0L4 15.8V20Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m13.6 6.2 4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.9 12.2a1.6 1.6 0 0 0 1.6 1.5h6a1.6 1.6 0 0 0 1.6-1.5L17.5 7M10 11v5.5M14 11v5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m16 16 4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M20.5 3.5 3.6 10.2c-.8.3-.7 1.4.1 1.7l4.6 1.5 1.8 5.3c.3.8 1.3.9 1.7.2l2.3-3.5 4.4 3.2c.7.5 1.7.1 1.8-.7l1.9-13c.2-1-.7-1.8-1.7-1.4Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m8.3 13.4 9.8-7.6-5.9 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3.2 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2 3.2 19h17.6L12 4.2Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 9.7v4.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><circle cx="12" cy="16.5" r="1" fill="currentColor"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 13.5 6.2 5.8A2 2 0 0 1 8.1 4.4h7.8a2 2 0 0 1 1.9 1.4L20 13.5v4.1a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-4.1Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M4 13.5h4.6l1.1 2.3h4.6l1.1-2.3H20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3.5c.5 4.6 2.4 6.5 7 7-4.6.5-6.5 2.4-7 7-.5-4.6-2.4-6.5-7-7 4.6-.5 6.5-2.4 7-7Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M19 15.5c.2 1.9 1 2.7 2.9 2.9-1.9.2-2.7 1-2.9 2.9-.2-1.9-1-2.7-2.9-2.9 1.9-.2 2.7-1 2.9-2.9Z" fill="currentColor"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5 5 6.2v5.2c0 4.1 2.7 7.8 7 9.1 4.3-1.3 7-5 7-9.1V6.2L12 3.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9 12 2.2 2.2L15.2 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 3.5v2M14.5 3.5v2M9.5 18.5v2M14.5 18.5v2M3.5 9.5h2M3.5 14.5h2M18.5 9.5h2M18.5 14.5h2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M12 21s6.5-5.5 6.5-10.6a6.5 6.5 0 1 0-13 0C5.5 15.5 12 21 12 21Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="10.3" r="2.3" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4.5 12h14M13 6.2l5.8 5.8-5.8 5.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </svg>
+
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><svg><use href="#i-plane"/></svg></span>
+        <span class="brand-text">
+          <span class="brand-name">InboxPilot</span>
+          <span class="brand-tag">Email triage &amp; morning digest</span>
+        </span>
+      </div>
+      <div class="masthead-tools">
+        <div class="chip-row" id="status-chips" aria-label="Workspace status"></div>
+        <button type="button" class="btn btn-ghost" id="refresh-btn" title="Refresh dashboard">
+          <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span>Refresh</span>
+        </button>
+        <button type="button" class="btn btn-primary" id="run-triage-btn">
+          <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span id="run-triage-label">Run triage</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="shell" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-title">
+      <p class="kicker" id="hero-date">Loading workspace…</p>
+      <h1 id="hero-title">Good morning, <span id="hero-name">there</span><span class="hero-dot">.</span></h1>
+      <p class="hero-copy" id="hero-copy">Connecting to the Gmail and Google Calendar MCP servers…</p>
+    </section>
+
+    <section class="stats" id="stats" aria-label="At a glance" hidden></section>
+
+    <section class="fatal card" id="fatal" hidden aria-live="assertive">
+      <div class="empty-icon empty-icon-danger"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg></div>
+      <h2>Could not load the dashboard</h2>
+      <p id="fatal-message">The server did not respond.</p>
+      <button type="button" class="btn btn-dark" id="fatal-retry-btn">
+        <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span>Try again</span>
+      </button>
+    </section>
+
+    <section class="empty-hero card" id="empty-state" hidden>
+      <div class="empty-art" aria-hidden="true">
+        <span class="empty-ring ring-1"></span>
+        <span class="empty-ring ring-2"></span>
+        <span class="empty-icon empty-icon-lg"><svg class="icon" aria-hidden="true"><use href="#i-inbox"/></svg></span>
+      </div>
+      <p class="kicker">Workspace connected</p>
+      <h2>Your inbox is ready to be read.</h2>
+      <p class="empty-copy">InboxPilot is connected to the bundled Gmail and Google Calendar MCP servers. Run the first triage to label the inbox, summarize every message, check your availability for meeting replies, and hold routine drafts here for your approval.</p>
+      <div class="empty-actions">
+        <button type="button" class="btn btn-primary btn-lg" id="empty-run-btn">
+          <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span>Run first triage</span>
+        </button>
+        <code class="empty-hint">or run <b>python -m inboxpilot triage</b></code>
+      </div>
+      <ul class="empty-points">
+        <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>Labels applied in Gmail</li>
+        <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>Routine replies drafted, never sent</li>
+        <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>Calendar checked before proposing times</li>
+      </ul>
+    </section>
+
+    <div class="layout" id="layout" hidden>
+      <div class="primary-col">
+        <!-- Draft approval queue -->
+        <section class="section" id="drafts-section" aria-labelledby="drafts-title">
+          <header class="section-head">
+            <div>
+              <p class="kicker">01 — Approval queue</p>
+              <h2 id="drafts-title">Drafts awaiting your nod</h2>
+              <p class="section-sub" id="drafts-sub">Nothing is sent until you approve it.</p>
+            </div>
+            <div class="segmented" id="draft-tabs" role="tablist" aria-label="Draft status"></div>
+          </header>
+          <div class="draft-list" id="draft-list"></div>
+          <div class="load-more-wrap" id="draft-more-wrap" hidden>
+            <button type="button" class="btn btn-ghost" id="draft-more-btn"></button>
+          </div>
+        </section>
+
+        <!-- Inbox -->
+        <section class="section" id="inbox-section" aria-labelledby="inbox-title">
+          <header class="section-head">
+            <div>
+              <p class="kicker">02 — Triage feed</p>
+              <h2 id="inbox-title">The morning read</h2>
+              <p class="section-sub" id="inbox-sub">Every message, sorted and summarized.</p>
+            </div>
+            <label class="switch" for="needs-toggle">
+              <input type="checkbox" id="needs-toggle">
+              <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+              <span class="switch-label">Needs attention only</span>
+            </label>
+          </header>
+
+          <div class="feed-toolbar">
+            <div class="filter-row" id="feed-filters" role="group" aria-label="Filter by label"></div>
+            <div class="search-row">
+              <label class="search-box" for="feed-search">
+                <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                <input type="search" id="feed-search" placeholder="Search sender, subject or summary…" autocomplete="off" maxlength="120" aria-label="Search emails">
+              </label>
+              <span class="result-count" id="feed-count" aria-live="polite"></span>
+            </div>
+          </div>
+
+          <div class="email-list" id="email-list"></div>
+          <div class="load-more-wrap" id="feed-more-wrap" hidden>
+            <button type="button" class="btn btn-ghost" id="feed-more-btn"></button>
+          </div>
+        </section>
+      </div>
+
+      <aside class="rail" aria-label="Today at a glance">
+        <!-- Calendar -->
+        <section class="rail-card" id="calendar-card" aria-labelledby="calendar-title">
+          <header class="rail-head">
+            <div>
+              <p class="kicker">On the calendar</p>
+              <h3 id="calendar-title">Today</h3>
+            </div>
+            <span class="rail-meta" id="calendar-date"></span>
+          </header>
+          <div id="calendar-list"></div>
+        </section>
+
+        <!-- Digest -->
+        <section class="rail-card" id="digest-card" aria-labelledby="digest-title">
+          <header class="rail-head">
+            <div>
+              <p class="kicker">Morning digest</p>
+              <h3 id="digest-title">Today’s front page</h3>
+            </div>
+            <span class="status-pill" id="digest-status">Preview</span>
+          </header>
+          <p class="digest-subject" id="digest-subject"></p>
+          <p class="digest-meta" id="digest-meta"></p>
+
+          <div class="digest-stage">
+            <div class="segmented segmented-sm" id="digest-modes" role="tablist" aria-label="Digest format">
+              <button type="button" role="tab" class="seg-btn is-active" data-digest-mode="html" aria-selected="true">Email preview</button>
+              <button type="button" role="tab" class="seg-btn" data-digest-mode="text" aria-selected="false">Plain text</button>
+            </div>
+            <div class="digest-frame-wrap" id="digest-frame-wrap"></div>
+          </div>
+
+          <div class="digest-foot">
+            <p class="digest-delivery" id="digest-delivery"></p>
+            <div class="digest-actions" id="digest-actions"></div>
+          </div>
+        </section>
+
+        <!-- Activity -->
+        <section class="rail-card" id="activity-card" aria-labelledby="activity-title">
+          <header class="rail-head">
+            <div>
+              <p class="kicker">Agent log</p>
+              <h3 id="activity-title">Recent activity</h3>
+            </div>
+          </header>
+          <div id="activity-list" class="activity-list"></div>
+        </section>
+
+        <!-- System -->
+        <section class="rail-card" id="system-card" aria-labelledby="system-title">
+          <header class="rail-head">
+            <div>
+              <p class="kicker">Under the hood</p>
+              <h3 id="system-title">Connections</h3>
+            </div>
+          </header>
+          <div id="system-list" class="system-list"></div>
+          <details class="manifest" id="manifest">
+            <summary>MCP tool manifest</summary>
+            <div id="manifest-body" class="manifest-body"></div>
+          </details>
+        </section>
+      </aside>
+    </div>
+
+    <footer class="footer">
+      <span class="footer-brand"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>InboxPilot <span id="footer-version"></span></span>
+      <span class="footer-note" id="footer-note">Routine replies stay in drafts until you approve them.</span>
+    </footer>
+  </main>
+
+  <div id="toasts" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

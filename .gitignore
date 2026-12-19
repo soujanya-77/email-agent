@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local configuration and secrets
+.env
+config/mcp_servers.json
+data/*
+!data/.gitkeep
+
+# Local runtime files
+*.log
+benchmarks/.tmp/
+web/__pycache__/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
