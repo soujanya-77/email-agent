@@ -10,7 +10,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import html as html_lib
+import json
+import logging
 import re
+import time
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.message import EmailMessage as MimeEmailMessage
@@ -20,8 +23,17 @@ from pathlib import Path
 from typing import Any
 
 from ..models import EmailMessage
+from ..retry import (
+    RetryPolicy,
+    http_status,
+    is_retryable_status,
+    is_transient_error,
+    retry_after_from_error,
+)
 from ..taxonomy import LABEL_NAMES
 from .base import WorkspaceError, WorkspaceGateway
+
+logger = logging.getLogger("inboxpilot.gateway.google")
 
 GMAIL_SCOPES = [
     "https://www.googleapis.com/auth/gmail.modify",
@@ -285,23 +297,49 @@ def parse_calendar_event(item: dict[str, Any]) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
+def _retry_policy_for(settings: Any) -> RetryPolicy:
+    policy = getattr(settings, "retry_policy", None)
+    return policy if isinstance(policy, RetryPolicy) else RetryPolicy()
+
+
 def authenticate(settings: Any) -> dict[str, Any]:
-    """Run the installed-app OAuth flow and save the refresh token."""
+    """Run the installed-app OAuth flow and persist the refresh token.
+
+    Tokens are taken from ``GOOGLE_OAUTH_TOKEN_JSON`` when configured and are
+    otherwise written to the gitignored token file for local use. Client
+    secrets can come from ``GOOGLE_CREDENTIALS_JSON`` or the credentials file.
+    """
     Request, Credentials, InstalledAppFlow, build, HttpError = _lazy_google()
     creds_path = Path(settings.google_credentials_file)
     token_path = Path(settings.google_token_file)
-    if not creds_path.exists():
-        raise WorkspaceError(
-            f"Google OAuth client file not found at {creds_path}. Download a Desktop app "
-            "OAuth client JSON from Google Cloud Console and save it there."
-        )
-    flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), GMAIL_SCOPES)
+    credentials_json = str(getattr(settings, "google_credentials_json", "") or "").strip()
+    if credentials_json:
+        try:
+            client_config = json.loads(credentials_json)
+        except json.JSONDecodeError as exc:
+            raise WorkspaceError("GOOGLE_CREDENTIALS_JSON is not valid JSON.") from exc
+        flow = InstalledAppFlow.from_client_config(client_config, GMAIL_SCOPES)
+    else:
+        if not creds_path.exists():
+            raise WorkspaceError(
+                f"Google OAuth client file not found at {creds_path}. Download a Desktop app "
+                "OAuth client JSON from Google Cloud Console and save it there, or set GOOGLE_CREDENTIALS_JSON."
+            )
+        flow = InstalledAppFlow.from_client_secrets_file(str(creds_path), GMAIL_SCOPES)
     creds = flow.run_local_server(port=0, access_type="offline", prompt="consent")
-    token_path.parent.mkdir(parents=True, exist_ok=True)
-    token_path.write_text(creds.to_json(), encoding="utf-8")
+    token_storage = "env" if getattr(settings, "google_oauth_token_json", "") else "file"
+    if token_storage == "file":
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text(creds.to_json(), encoding="utf-8")
+    # Never print or return the token here; the CLI tells the user how to
+    # store it in GOOGLE_OAUTH_TOKEN_JSON when env storage is selected.
     service = build("gmail", "v1", credentials=creds, cache_discovery=False)
     profile = service.users().getProfile(userId="me").execute()
-    return {"email": profile.get("emailAddress", ""), "name": settings.owner_name}
+    return {
+        "email": profile.get("emailAddress", ""),
+        "name": settings.owner_name,
+        "token_storage": token_storage,
+    }
 
 
 class _GoogleBase:
@@ -315,8 +353,19 @@ class _GoogleBase:
         if self._credentials is not None and self._credentials.valid:
             return self._credentials
         token_path = Path(self.settings.google_token_file)
+        token_json = str(getattr(self.settings, "google_oauth_token_json", "") or "").strip()
         creds = None
-        if token_path.exists():
+        if token_json:
+            try:
+                token_info = json.loads(token_json)
+                if not isinstance(token_info, dict):
+                    raise ValueError("token JSON must be an object")
+                creds = Credentials.from_authorized_user_info(token_info, GMAIL_SCOPES)
+            except Exception as exc:
+                raise WorkspaceError(
+                    "GOOGLE_OAUTH_TOKEN_JSON is not a valid authorized-user token JSON document."
+                ) from exc
+        elif token_path.exists():
             try:
                 creds = Credentials.from_authorized_user_file(str(token_path), GMAIL_SCOPES)
             except Exception:
@@ -328,25 +377,42 @@ class _GoogleBase:
                 creds = None
         if creds is not None and not creds.valid:
             if creds.expired and creds.refresh_token:
-                try:
-                    creds.refresh(Request())
-                except Exception as exc:
-                    raise WorkspaceError(
-                        f"Google OAuth token refresh failed ({exc}). Re-run `python -m inboxpilot auth`."
-                    ) from exc
+                policy = _retry_policy_for(self.settings)
+                attempts = max(1, policy.attempts)
+                for attempt in range(1, attempts + 1):
+                    try:
+                        creds.refresh(Request())
+                        break
+                    except Exception as exc:
+                        if attempt < attempts and is_transient_error(exc):
+                            delay = policy.delay(attempt)
+                            logger.warning(
+                                "Google OAuth token refresh failed (%s); retrying in %.2fs (%d/%d)",
+                                exc,
+                                delay,
+                                attempt,
+                                attempts,
+                            )
+                            time.sleep(delay)
+                            continue
+                        raise WorkspaceError(
+                            f"Google OAuth token refresh failed ({exc}). Re-run `python -m inboxpilot auth`."
+                        ) from exc
             else:
                 creds = None
         if creds is None or not creds.valid:
             raise WorkspaceError(
-                "Google account is not connected. Run `python -m inboxpilot auth` first."
+                "Google account is not connected. Set GOOGLE_OAUTH_TOKEN_JSON or run `python -m inboxpilot auth` first."
             )
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(creds.to_json(), encoding="utf-8")
+        if not token_json:
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            token_path.write_text(creds.to_json(), encoding="utf-8")
         self._credentials = creds
         return creds
 
     def _save_credentials(self) -> None:
-        if self._credentials is not None:
+        # Env-managed tokens (GOOGLE_OAUTH_TOKEN_JSON) are never written to disk.
+        if self._credentials is not None and not getattr(self.settings, "google_oauth_token_json", ""):
             Path(self.settings.google_token_file).write_text(self._credentials.to_json(), encoding="utf-8")
 
 
@@ -374,16 +440,52 @@ class GmailRestBackend(_GoogleBase):
             self._service = build("gmail", "v1", credentials=self._load_credentials(), cache_discovery=False)
         return self._service
 
-    def _call(self, context: str, fn: Any) -> Any:
-        _, _, _, _, HttpError = _lazy_google()
-        try:
-            return fn()
-        except HttpError as exc:
-            raise WorkspaceError(f"{context}: {_http_error_message(exc)}") from exc
-        except WorkspaceError:
-            raise
-        except Exception as exc:
-            raise WorkspaceError(f"{context}: {exc}") from exc
+    def _call(
+        self,
+        context: str,
+        fn: Any,
+        *,
+        retryable: bool = True,
+        rate_limit_only: bool = False,
+    ) -> Any:
+        """Call a Google API function with bounded retry/backoff.
+
+        Reads and idempotent writes retry transient timeouts and HTTP
+        408/425/429/5xx responses. ``rate_limit_only`` retries only explicit
+        408/429 responses (safe because the provider rejected the request
+        before acting). Non-idempotent sends pass ``retryable=False``.
+        """
+        HttpError = _lazy_google()[4]
+        policy = _retry_policy_for(self.settings)
+        attempts = max(1, policy.attempts) if retryable else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return fn()
+            except WorkspaceError:
+                raise
+            except Exception as exc:
+                status = http_status(exc)
+                is_http_error = isinstance(exc, HttpError) or status is not None
+                if is_http_error:
+                    retry_now = status in {408, 429} if rate_limit_only else is_retryable_status(status)
+                else:
+                    retry_now = (not rate_limit_only) and is_transient_error(exc)
+                if attempt < attempts and retry_now:
+                    delay = policy.delay(attempt, retry_after_from_error(exc))
+                    logger.warning(
+                        "%s failed (%s); retrying in %.2fs (attempt %d/%d)",
+                        context,
+                        exc,
+                        delay,
+                        attempt,
+                        attempts,
+                    )
+                    time.sleep(delay)
+                    continue
+                if isinstance(exc, HttpError):
+                    raise WorkspaceError(f"{context}: {_http_error_message(exc)}") from exc
+                raise WorkspaceError(f"{context}: {exc}") from exc
+        raise WorkspaceError(f"{context}: failed after {attempts} attempts.")
 
     def get_profile(self) -> dict[str, str]:
         service = self._get_service()
@@ -433,6 +535,7 @@ class GmailRestBackend(_GoogleBase):
                 },
             )
             .execute(),
+            rate_limit_only=True,
         )
         return str(created["id"])
 
@@ -455,7 +558,13 @@ class GmailRestBackend(_GoogleBase):
         payload: dict[str, Any] = {"message": {"raw": encode_raw(mime)}}
         if thread_id:
             payload["message"]["threadId"] = thread_id
-        result = self._call("Gmail draft create", lambda: service.users().drafts().create(userId="me", body=payload).execute())
+        result = self._call(
+            "Gmail draft create",
+            lambda: service.users().drafts().create(userId="me", body=payload).execute(),
+            # Creating a draft is not idempotent: retry only an explicit rate
+            # limit rejection, never an ambiguous timeout/5xx.
+            rate_limit_only=True,
+        )
         draft_id = str(result.get("id") or "")
         if not draft_id:
             raise WorkspaceError("Gmail did not return a draft id.")
@@ -474,36 +583,52 @@ class GmailRestBackend(_GoogleBase):
 
     def send_draft(self, *, draft_id: str, message_id: str, thread_id: str, to_email: str, subject: str, body: str) -> dict[str, Any]:
         service = self._get_service()
-        _, _, _, _, HttpError = _lazy_google()
         mime = build_reply_mime(to_email=to_email, subject=subject, body=body, in_reply_to=message_id)
         raw = encode_raw(mime)
         # Sync dashboard edits into the provider draft, then send that draft.
+        # Sending is never retried automatically: a retry after an ambiguous
+        # failure could deliver the reply twice.
         try:
             message: dict[str, Any] = {"raw": raw}
             if thread_id:
                 message["threadId"] = thread_id
-            service.users().drafts().update(userId="me", draftId=draft_id, body={"message": message}).execute()
-            result = service.users().drafts().send(userId="me", body={"id": draft_id}).execute()
+            self._call(
+                "Gmail draft update",
+                lambda: service.users().drafts().update(userId="me", draftId=draft_id, body={"message": message}).execute(),
+            )
+            result = self._call(
+                "Gmail draft send",
+                lambda: service.users().drafts().send(userId="me", body={"id": draft_id}).execute(),
+                retryable=False,
+            )
             return result
-        except HttpError as exc:
-            if getattr(exc, "status_code", None) not in {404, 400} and "not found" not in str(exc).lower():
-                raise WorkspaceError(f"Gmail draft send: {_http_error_message(exc)}") from exc
+        except WorkspaceError as exc:
+            status = http_status(exc.__cause__) if exc.__cause__ is not None else None
+            if status not in {404, 400} and "not found" not in str(exc).lower():
+                raise
         # The provider draft may have been deleted from Gmail; send directly in-thread.
         payload: dict[str, Any] = {"raw": raw}
         if thread_id:
             payload["threadId"] = thread_id
-        result = self._call("Gmail send", lambda: service.users().messages().send(userId="me", body=payload).execute())
+        result = self._call(
+            "Gmail send",
+            lambda: service.users().messages().send(userId="me", body=payload).execute(),
+            retryable=False,
+        )
         return result
 
     def delete_draft(self, draft_id: str) -> None:
         service = self._get_service()
-        _, _, _, _, HttpError = _lazy_google()
         try:
-            service.users().drafts().delete(userId="me", id=draft_id).execute()
-        except HttpError as exc:
-            if getattr(exc, "status_code", None) == 404:
+            self._call(
+                "Gmail draft delete",
+                lambda: service.users().drafts().delete(userId="me", id=draft_id).execute(),
+            )
+        except WorkspaceError as exc:
+            cause = exc.__cause__
+            if cause is not None and http_status(cause) == 404:
                 return
-            raise WorkspaceError(f"Gmail draft delete: {_http_error_message(exc)}") from exc
+            raise
 
     def send_digest(self, *, subject: str, html: str, text: str) -> dict[str, Any]:
         service = self._get_service()
@@ -512,6 +637,7 @@ class GmailRestBackend(_GoogleBase):
         return self._call(
             "Gmail digest send",
             lambda: service.users().messages().send(userId="me", body={"raw": encode_raw(mime)}).execute(),
+            retryable=False,
         )
 
 
@@ -526,27 +652,24 @@ class CalendarRestBackend(_GoogleBase):
 
     def list_events(self, start_iso: str, end_iso: str) -> list[dict[str, Any]]:
         service = self._get_service()
-        _, _, _, _, HttpError = _lazy_google()
         try:
             start = datetime.fromisoformat(start_iso.replace("Z", "+00:00")).astimezone(timezone.utc)
             end = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).astimezone(timezone.utc)
         except ValueError as exc:
             raise WorkspaceError(f"Invalid calendar window: {exc}") from exc
-        try:
-            response = (
-                service.events()
-                .list(
-                    calendarId=self.settings.google_calendar_id,
-                    timeMin=start.isoformat().replace("+00:00", "Z"),
-                    timeMax=end.isoformat().replace("+00:00", "Z"),
-                    singleEvents=True,
-                    orderBy="startTime",
-                    maxResults=250,
-                )
-                .execute()
+        response = self._call(
+            "Calendar event list",
+            lambda: service.events()
+            .list(
+                calendarId=self.settings.google_calendar_id,
+                timeMin=start.isoformat().replace("+00:00", "Z"),
+                timeMax=end.isoformat().replace("+00:00", "Z"),
+                singleEvents=True,
+                orderBy="startTime",
+                maxResults=250,
             )
-        except HttpError as exc:
-            raise WorkspaceError(f"Calendar event list: {_http_error_message(exc)}") from exc
+            .execute(),
+        )
         events: list[dict[str, Any]] = []
         for item in response.get("items") or []:
             parsed = parse_calendar_event(item)

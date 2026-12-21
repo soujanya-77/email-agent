@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-19T09:34:54+00:00",
+  "generated_at": "2026-12-21T05:27:26+00:00",
   "environment": {
     "inboxpilot_version": "1.0.0",
     "python": "3.12.10",
@@ -36,19 +36,19 @@
     "meeting_drafts_missing_calendar_note": 0,
     "action_drafts_with_calendar_note": 0,
     "needs_human": 25,
-    "measured_seconds": 10.3729,
-    "measured_minutes": 0.1729,
+    "measured_seconds": 7.6297,
+    "measured_minutes": 0.1272,
     "manual_minutes_modeled": 100.0,
-    "time_saved_minutes_modeled": 99.8271,
-    "speedup_factor_modeled": 578.4
+    "time_saved_minutes_modeled": 99.8728,
+    "speedup_factor_modeled": 786.4
   },
   "mismatches": [],
   "days": [
     {
       "day_index": 1,
-      "date": "2026-12-14",
-      "weekday": "Monday",
-      "simulated_now": "2026-12-14T18:00:00+05:30",
+      "date": "2026-12-15",
+      "weekday": "Tuesday",
+      "simulated_now": "2026-12-15T18:00:00+05:30",
       "emails_seeded": 10,
       "emails_processed": 10,
       "fetched": 10,
@@ -69,10 +69,10 @@
       "engine": "heuristic-offline-v1",
       "mode": "demo",
       "transport": "mcp",
-      "pipeline_seconds": 2.0024,
-      "triage_reported_seconds": 0.3304,
+      "pipeline_seconds": 1.5436,
+      "triage_reported_seconds": 0.2648,
       "digest": {
-        "subject": "Morning Digest · Mon, 14 Dec · 6 need you, 2 drafts ready",
+        "subject": "Morning Digest · Tue, 15 Dec · 6 need you, 2 drafts ready",
         "email_count": 10,
         "status": "preview"
       },
@@ -80,9 +80,9 @@
     },
     {
       "day_index": 2,
-      "date": "2026-12-15",
-      "weekday": "Tuesday",
-      "simulated_now": "2026-12-15T18:00:00+05:30",
+      "date": "2026-12-16",
+      "weekday": "Wednesday",
+      "simulated_now": "2026-12-16T18:00:00+05:30",
       "emails_seeded": 10,
       "emails_processed": 10,
       "fetched": 10,
@@ -103,10 +103,10 @@
       "engine": "heuristic-offline-v1",
       "mode": "demo",
       "transport": "mcp",
-      "pipeline_seconds": 2.0547,
-      "triage_reported_seconds": 0.379,
+      "pipeline_seconds": 1.5345,
+      "triage_reported_seconds": 0.2825,
       "digest": {
-        "subject": "Morning Digest · Tue, 15 Dec · 5 need you, 2 drafts ready",
+        "subject": "Morning Digest · Wed, 16 Dec · 5 need you, 2 drafts ready",
         "email_count": 10,
         "status": "preview"
       },
@@ -114,9 +114,9 @@
     },
     {
       "day_index": 3,
-      "date": "2026-12-16",
-      "weekday": "Wednesday",
-      "simulated_now": "2026-12-16T18:00:00+05:30",
+      "date": "2026-12-17",
+      "weekday": "Thursday",
+      "simulated_now": "2026-12-17T18:00:00+05:30",
       "emails_seeded": 10,
       "emails_processed": 10,
       "fetched": 10,
@@ -137,10 +137,10 @@
       "engine": "heuristic-offline-v1",
       "mode": "demo",
       "transport": "mcp",
-      "pipeline_seconds": 2.0172,
-      "triage_reported_seconds": 0.3963,
+      "pipeline_seconds": 1.5243,
+      "triage_reported_seconds": 0.2673,
       "digest": {
-        "subject": "Morning Digest · Wed, 16 Dec · 5 need you, 2 drafts ready",
+        "subject": "Morning Digest · Thu, 17 Dec · 5 need you, 2 drafts ready",
         "email_count": 10,
         "status": "preview"
       },
@@ -148,9 +148,9 @@
     },
     {
       "day_index": 4,
-      "date": "2026-12-17",
-      "weekday": "Thursday",
-      "simulated_now": "2026-12-17T18:00:00+05:30",
+      "date": "2026-12-18",
+      "weekday": "Friday",
+      "simulated_now": "2026-12-18T18:00:00+05:30",
       "emails_seeded": 10,
       "emails_processed": 10,
       "fetched": 10,
@@ -171,10 +171,10 @@
       "engine": "heuristic-offline-v1",
       "mode": "demo",
       "transport": "mcp",
-      "pipeline_seconds": 2.1152,
-      "triage_reported_seconds": 0.4357,
+      "pipeline_seconds": 1.5635,
+      "triage_reported_seconds": 0.2929,
       "digest": {
-        "subject": "Morning Digest · Thu, 17 Dec · 5 need you, 3 drafts ready",
+        "subject": "Morning Digest · Fri, 18 Dec · 5 need you, 3 drafts ready",
         "email_count": 10,
         "status": "preview"
       },
@@ -182,9 +182,9 @@
     },
     {
       "day_index": 5,
-      "date": "2026-12-18",
-      "weekday": "Friday",
-      "simulated_now": "2026-12-18T18:00:00+05:30",
+      "date": "2026-12-21",
+      "weekday": "Monday",
+      "simulated_now": "2026-12-21T18:00:00+05:30",
       "emails_seeded": 10,
       "emails_processed": 10,
       "fetched": 10,
@@ -205,10 +205,10 @@
       "engine": "heuristic-offline-v1",
       "mode": "demo",
       "transport": "mcp",
-      "pipeline_seconds": 2.1834,
-      "triage_reported_seconds": 0.4923,
+      "pipeline_seconds": 1.4638,
+      "triage_reported_seconds": 0.2772,
       "digest": {
-        "subject": "Morning Digest · Fri, 18 Dec · 4 need you, 2 drafts ready",
+        "subject": "Morning Digest · Mon, 21 Dec · 4 need you, 2 drafts ready",
         "email_count": 10,
         "status": "preview"
       },

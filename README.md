@@ -14,7 +14,8 @@ It ships with two stdio **Model Context Protocol (MCP)** servers (Gmail and Goog
 - **Calendar-aware replies:** before drafting a `Meeting` reply, the agent reads upcoming events through the Calendar MCP server and records the availability check on the draft.
 - **Approval dashboard:** search/filter mail, edit drafts, approve/send, reject, preview the digest, send it once per day, and follow an activity feed.
 - **Morning digest:** one-page HTML + plain-text summary of the last 24 hours, with a built-in scheduler (`08:00` local by default), manual preview and send controls, and duplicate-send protection.
-- **Two engines:** a deterministic offline heuristic engine (default) and an optional OpenAI-compatible LLM engine with automatic fallback.
+- **Two engines:** a deterministic offline heuristic engine (default) and an optional OpenAI-compatible LLM engine with strict schema validation, one corrective retry, needs-review escalation on invalid output, and offline fallback on transport failure.
+- **Resilience + audit:** bounded exponential-backoff retries for transient API/MCP failures (never for sends), environment-backed OAuth/MCP secrets, and an append-only JSONL decision audit log.
 
 ## Quickstart (zero credentials)
 
@@ -45,7 +46,7 @@ On macOS/Linux activate with `source .venv/bin/activate`; the same `python -m in
 
 ## Benchmark (measured on this machine)
 
-The benchmark runs five simulated weekdays (2026-12-14 through 2026-12-18), 10 synthetic emails per day, in a fresh temporary workspace per day. Each day starts the real MCP gateway over stdio, fetches that day's mail, labels/summarizes it, performs calendar checks for `Meeting` drafts, creates drafts, applies labels, and builds the digest.
+The benchmark runs the five most recent weekdays (2026-12-15 through 2026-12-21 in the latest run), 10 synthetic emails per day, in a fresh temporary workspace per day. Each day starts the real MCP gateway over stdio, fetches that day's mail, labels/summarizes it, performs calendar checks for `Meeting` drafts, creates drafts, applies labels, and builds the digest.
 
 | Metric | Result |
 |---|---:|
@@ -53,13 +54,13 @@ The benchmark runs five simulated weekdays (2026-12-14 through 2026-12-18), 10 s
 | Label accuracy vs. hand-assigned corpus labels | 50/50 (**100.0%**) |
 | Routine drafts created | 11 (7 `Meeting`, 4 `Action Needed`) |
 | Expected routine drafts / needs human review | 11 / 25 |
-| Pipeline time per day | 2.002 s, 2.055 s, 2.017 s, 2.115 s, 2.183 s |
-| **Total measured pipeline time (Y)** | **10.37 s = 0.173 min** |
+| Pipeline time per day | 1.544 s, 1.534 s, 1.524 s, 1.563 s, 1.464 s |
+| **Total measured pipeline time (Y)** | **7.63 s = 0.127 min** |
 | Manual baseline (X, modeled at 2.0 min/email) | 100.0 min |
-| Modeled time saved / speedup | 99.83 min / 578× |
+| Modeled time saved / speedup | 99.87 min / 786× |
 | Engine / transport / mode | `heuristic-offline-v1` / MCP stdio / demo |
 
-**Result line:** 100 minutes to 0.17 minutes over 5 test days, with 100.0% labeled correctly.
+**Result line:** 100 minutes to 0.13 minutes over 5 test days, with 100.0% labeled correctly.
 
 > Read the caveats before quoting that line. X is a **modeled** baseline, not a timed human study; Y and Z are measured on **synthetic** emails using the deterministic **offline** engine. This is a reproducible software benchmark, not evidence of real-inbox accuracy or live Google API latency.
 
@@ -109,7 +110,7 @@ Copy `.env.example` to `.env` if you want to override defaults. `.env` is gitign
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `INBOXPILOT_DATA_DIR` | `data` | SQLite DB, demo state, OAuth token, logs |
+| `INBOXPILOT_DATA_DIR` | `data` | SQLite DB, demo state, logs, decision audit log |
 | `OWNER_NAME` / `OWNER_EMAIL` | `Soujanya` / `soujanya@example.com` | Digest recipient/owner and demo greeting seed |
 | `TIMEZONE` | `Asia/Kolkata` | Schedule, calendar, and digest day calculations |
 | `WORKSPACE_MODE` | `demo` | `demo` synthetic workspace or `google` real Gmail/Calendar |
@@ -117,13 +118,18 @@ Copy `.env.example` to `.env` if you want to override defaults. `.env` is gitign
 | `LLM_PROVIDER` | `auto` | `auto` (LLM when key present), `heuristic`, or `openai` |
 | `LLM_API_KEY` | empty | API key for an OpenAI-compatible chat completions endpoint |
 | `LLM_BASE_URL` / `LLM_MODEL` | `https://api.openai.com/v1` / `gpt-4o-mini` | Compatible endpoint and model |
-| `LLM_TIMEOUT_SECONDS` | `30` | Per-request timeout; failures fall back to the heuristic engine |
+| `LLM_TIMEOUT_SECONDS` | `30` | Per-request timeout; transient failures retry, then fall back safely |
+| `API_RETRY_ATTEMPTS` | `3` | Maximum attempts for retryable LLM, Gmail/Calendar, and MCP calls |
+| `API_RETRY_BASE_DELAY` / `API_RETRY_MAX_DELAY` | `0.5` / `8.0` | Exponential-backoff base and cap in seconds (honors `Retry-After`) |
+| `API_RETRY_JITTER` | `0.15` | Bounded jitter multiplier applied to backoff delays |
 | `DIGEST_HOUR` / `DIGEST_MINUTE` | `8` / `0` | Local digest send time |
 | `DIGEST_WINDOW_HOURS` | `24` | Lookback window for digest emails |
 | `SCHEDULER_ENABLED` | `true` | In-process daily digest scheduler |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | Dashboard bind address; keep it on localhost |
-| `GOOGLE_CREDENTIALS_FILE` | `data/credentials.json` | OAuth desktop client JSON (Google mode) |
-| `GOOGLE_TOKEN_FILE` | `data/token.json` | Saved OAuth token (Google mode) |
+| `GOOGLE_CREDENTIALS_JSON` | empty | Preferred: Desktop-app OAuth client JSON supplied via the environment |
+| `GOOGLE_OAUTH_TOKEN_JSON` | empty | Preferred: authorized-user token JSON supplied via the environment (never written to disk when set) |
+| `GOOGLE_CREDENTIALS_FILE` | `data/credentials.json` | Local file fallback when `GOOGLE_CREDENTIALS_JSON` is empty (gitignored) |
+| `GOOGLE_TOKEN_FILE` | `data/token.json` | Local file fallback when `GOOGLE_OAUTH_TOKEN_JSON` is empty (gitignored) |
 | `GOOGLE_CALENDAR_ID` | `primary` | Calendar to read for availability and digest events |
 | `GMAIL_LABEL_PREFIX` | `InboxPilot` | Gmail labels are created/read as `InboxPilot/<Label>` |
 | `GMAIL_FETCH_LIMIT` | `50` | Default fetch limit (1–500) |
@@ -134,8 +140,8 @@ The Google path is implemented but **was not live-tested here** because no OAuth
 
 1. In Google Cloud Console, create (or select) a project and enable **Gmail API** and **Google Calendar API**.
 2. Configure the OAuth consent screen. For a personal/testing app, add your Google account as a test user.
-3. Create an OAuth client ID of type **Desktop app**, download the JSON, and save it as `data/credentials.json` (gitignored).
-4. Set in `.env`:
+3. Create an OAuth client ID of type **Desktop app**, download the JSON, and either set `GOOGLE_CREDENTIALS_JSON` in your environment or save it as `data/credentials.json` (gitignored).
+4. Set in `.env` / your environment:
 
    ```ini
    WORKSPACE_MODE=google
@@ -153,15 +159,15 @@ The Google path is implemented but **was not live-tested here** because no OAuth
    python -m inboxpilot pull --limit 50
    ```
 
-   `auth` opens a local browser/loopback flow, requests the scopes below, and writes the refresh token to `data/token.json`. Use the dashboard's **Run triage** button only after the account is connected.
+   `auth` opens a local browser/loopback flow and requests the scopes below. If `GOOGLE_OAUTH_TOKEN_JSON` is set, the token is kept in memory and not written to disk; update that env var if Google rotated the refresh token. Otherwise the refresh token is written to the gitignored `data/token.json`. For environment-only storage, copy the token JSON from `data/token.json` into `GOOGLE_OAUTH_TOKEN_JSON` (single-line JSON) and delete the file. Secrets are never committed to code or `.env.example`. Use the dashboard's **Run triage** button only after the account is connected.
 
-Requested scopes: `gmail.modify` (read, label, draft management), `gmail.send` (send approved replies and the digest), `calendar.readonly` (availability and today's events), and `userinfo.email` (account check). The calendar integration is read-only. Note that `gmail.modify` is a broad scope; use a test account or restrict the OAuth app appropriately. OAuth tokens and the SQLite database are stored locally, and the server has no multi-user authentication, so do not expose it beyond localhost.
+Requested scopes: `gmail.modify` (read, label, draft management), `gmail.send` (send approved replies and the digest), `calendar.readonly` (availability and today's events), and `userinfo.email` (account check). The calendar integration is read-only. Note that `gmail.modify` is a broad scope; use a test account or restrict the OAuth app appropriately. OAuth tokens and the SQLite database stay local; with `GOOGLE_OAUTH_TOKEN_JSON` / `GOOGLE_CREDENTIALS_JSON` the tokens live only in the process environment. The server has no multi-user authentication, so do not expose it beyond localhost.
 
 With `WORKSPACE_TRANSPORT=mcp` in Google mode, the bundled MCP servers run locally over stdio and call Gmail/Calendar APIs behind the tool contract. Setting `WORKSPACE_TRANSPORT=rest` bypasses the MCP servers and uses the direct gateway (`inboxpilot/gateway/google.py`).
 
 ### Optional LLM engine
 
-Set `LLM_API_KEY` (and optionally `LLM_BASE_URL`, `LLM_MODEL`, `LLM_PROVIDER=openai`) to use an OpenAI-compatible `/chat/completions` endpoint with JSON-mode prompts. On request errors or invalid JSON, the resilient wrapper falls back to the heuristic engine. LLM cost, latency, and real-hosted-model label accuracy were not measured here; the benchmark uses the offline heuristic engine.
+Set `LLM_API_KEY` (and optionally `LLM_BASE_URL`, `LLM_MODEL`, `LLM_PROVIDER=openai`) to use an OpenAI-compatible `/chat/completions` endpoint with JSON-mode prompts. The model response is validated against a strict schema (`AnalysisPayload` / `DraftPayload` in `inboxpilot/models.py`): exactly the required fields, no extras, labels limited to the six-label taxonomy, booleans as booleans, and confidence within `0.0–1.0`. Invalid JSON, schema errors, or an unknown label trigger one corrective retry with the validation error appended to the prompt. If the second response is still invalid, analysis becomes **needs review** (`FYI`, `needs_human=true`, confidence `0.0`, no draft) and an invalid draft escalates to human review instead of being created. Transport failures after bounded retries fall back to the deterministic offline engine. LLM cost, latency, and real-hosted-model label accuracy were not measured here; the benchmark uses the offline heuristic engine.
 
 ## MCP servers and gateway
 
@@ -187,7 +193,7 @@ Optional `config/mcp_servers.json` (gitignored) can override the launch command,
     "command": "python",
     "args": ["-m", "my_gmail_mcp_server"],
     "cwd": "C:/path/to/server",
-    "env": {"MY_SERVER_TOKEN": "..."},
+    "env": {"MY_SERVER_TOKEN": "${MY_SERVER_TOKEN}"},
     "tools": {"list_messages": "gmail_list_messages"}
   },
   "calendar": {
@@ -196,7 +202,7 @@ Optional `config/mcp_servers.json` (gitignored) can override the launch command,
 }
 ```
 
-If `command` is supplied, the entry is launched as a custom server; if only `env` is supplied, it is merged into the bundled server's environment. `tools` maps the logical names above to the server's actual tool names.
+If `command` is supplied, the entry is launched as a custom server; if only `env` is supplied, it is merged into the bundled server's environment. `tools` maps the logical names above to the server's actual tool names. Environment values (and args/cwd/command) may reference `${VAR}`; the value is read from the process environment at launch and a missing variable fails with a clear error. Put tokens and OAuth JSON in environment variables—or reference them with `${VAR}` here—rather than writing secret literals into `config/mcp_servers.json` (which is gitignored anyway). `GOOGLE_OAUTH_TOKEN_JSON` / `GOOGLE_CREDENTIALS_JSON` from settings are forwarded to the MCP server processes automatically.
 
 ## Dashboard
 
@@ -247,17 +253,47 @@ The FastAPI lifespan starts an in-process scheduler unless `SCHEDULER_ENABLED=fa
 
 The digest is local-day aware (default lookback 24 hours), includes processed emails, highlights items needing attention, routine drafts held for approval, today's calendar events, and a compact "already handled" section. `POST /api/digest/send` and `python -m inboxpilot digest --send` are idempotent per local day unless `force`/`--force` is passed.
 
+## Failure modes and resilience
+
+InboxPilot keeps the **human approval boundary unchanged**: triage can label messages and create provider drafts held as `pending`, but the only code path that sends a reply is an explicit `POST /api/drafts/{id}/approve` (or `TriageService.approve_draft`). Sends are never auto-sent or automatically retried.
+
+| Failure mode | How InboxPilot handles it |
+|---|---|
+| HTTP `408`/`425`/`429`/`5xx` or timeouts from the LLM | `OpenAICompatibleEngine` retries up to `API_RETRY_ATTEMPTS` with exponential backoff plus bounded jitter (`API_RETRY_BASE_DELAY`, `API_RETRY_MAX_DELAY`). `Retry-After` is parsed (seconds or HTTP date) and capped by the max delay. If all attempts fail, `ResilientEngine` falls back to the offline heuristic engine. |
+| LLM returns invalid JSON, missing/extra fields, wrong types, confidence outside `0.0–1.0`, or an unknown label | Output is validated with strict Pydantic schemas limited to the six labels. The engine retries **once** with the validation error appended to the prompt. If still invalid, triage records a **needs-review** result (`FYI`, `needs_human=true`, confidence `0.0`, no draft, `fallback_needs_review` audit entry) rather than trusting the model. |
+| LLM returns an unusable draft | Strict draft schema validation (`subject` non-empty, `body` 20–4000 chars) retries once, then raises `LLMOutputError`. Triage converts that into a human-review item and creates **no** provider draft. An empty draft from any engine is also escalated, never created. |
+| Gmail/Calendar REST rate limit, transient 5xx, or connection timeout | Reads and idempotent writes (`get_profile`, list/fetch messages, label list/create/apply, draft update/delete, calendar list, token refresh for transient errors) retry with the same backoff policy; REST `429` honors `Retry-After`. Non-idempotent operations are deliberately narrower: `create_draft` retries only on explicit `408`/`429` (safe because the API rejected the request before acting), and `drafts.send`, `messages.send`, and digest send are **never** automatically retried so a timeout cannot deliver a message twice. |
+| A pending draft fails to send | `approve_draft` catches `WorkspaceError`, keeps the draft `pending` with the error stored and surfaced in the dashboard/activity feed, and writes a `send_approved` audit entry with `outcome="failed"`. Re-approving after the user checks is safe. A rejected draft deletes the provider draft best-effort; deletion failure is logged and recorded in the reject audit entry, and the message is still marked rejected (never sent). |
+| MCP server fails to start, is missing a required tool, or drops a call | Startup validates all required Gmail and Calendar tools and returns a clear `WorkspaceError` pointing at `data/logs/mcp.log`. At call time, transient MCP transport failures (`RetryableMCPError`) on read/idempotent tools are retried with the shared backoff policy. Domain `ToolError`s (for example `Unknown label`, `Invalid calendar window`) are not retried. `create_draft`, `send_draft`, and `send_digest` are never retried automatically. Exhausted failures surface as HTTP `502` JSON errors with the activity log intact. |
+| OAuth credentials or token are missing, invalid, or the refresh fails | `GOOGLE_OAUTH_TOKEN_JSON` / `GOOGLE_CREDENTIALS_JSON` take precedence over local files; env-sourced tokens are never written to disk. Missing/invalid token JSON raises an actionable `WorkspaceError` instead of crashing the process. Transient refresh failures are retried with backoff; permanent failures ask the user to re-run `python -m inboxpilot auth`. Tokens are never logged or echoed. |
+| Digest send fails or is requested twice | Failed digest attempts are recorded with status `failed` and retried at most once a minute in the local digest window. Sending is idempotent per local day unless `force` is passed, and digest sends are not auto-retried at the gateway level. |
+| Malformed or unexpected provider payload | Provider payloads (MCP tool results, Gmail/Calendar JSON, LLM envelopes) are validated/parsed with clear `WorkspaceError`/`LLMError` messages when they have the wrong shape. |
+
+### Decision audit log
+
+Every triage, edit, approval, rejection, and send outcome appends one JSON object per line to `data/logs/decisions.jsonl` (`DecisionAudit` in `inboxpilot/audit.py`). The file is opened only in append mode. Each entry includes:
+
+- `timestamp` (UTC ISO-8601)
+- `input_hash` (SHA-256 of the triage email input, or of the draft content for edit/approve/reject decisions)
+- `label` and `confidence`
+- `action` (`draft_created`, `needs_human_review`, `fallback_needs_review`, `labeled`, `draft_edited`, `send_approved`, `send_rejected`) and `outcome` (`pending_approval`, `queued_for_review`, `no_reply_needed`, `sent`, `failed`, `rejected`)
+- `email_id`, `draft_id`, `actor` (`triage` or `human`), `reason`, and optional `details`
+
+The log is local and append-only by convention, not tamper-proof; protect/rotate it like any other local audit file. Audit writes are synchronous, so a non-writable data directory surfaces an error rather than silently skipping the record.
+
 ## Project structure
 
 ```text
 inboxpilot/
-  config.py            environment settings
-  models.py            Pydantic models
+  config.py            environment settings + retry policy
+  models.py            Pydantic models + strict LLM response schemas
+  retry.py             exponential-backoff policy, Retry-After parsing
+  audit.py             append-only JSONL decision audit log
   taxonomy.py          six labels + routine/risk policy + calendar-notice detection
   scheduling.py        timezone, working-hours, availability helpers
   store.py             SQLite persistence (emails, drafts, digests, activity)
-  triage.py            fetch → analyze → policy → calendar → draft → label
-  llm.py               heuristic, OpenAI-compatible and resilient engines + draft text
+  triage.py            fetch → analyze → policy → calendar → draft → label + audit
+  llm.py               heuristic, validated OpenAI-compatible, resilient engines
   digest.py            HTML/text digest builder and sender
   scheduler.py         daily digest scheduler
   server.py            FastAPI app, dashboard payload, API routes, CSRF header guard
@@ -291,11 +327,13 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-The suite covers scheduling/time zones, taxonomy and policy, LLM parsing/fallback/drafting, triage lifecycle and send failures, digest/scheduler edge cases, API/CSRF behavior, MCP stdio gateway and error propagation, and mocked Google OAuth/REST parsing. Last local run: **82 passed** on Python 3.12.10 (Windows). CI runs the same pytest command on Python 3.12 on Ubuntu.
+The suite covers scheduling/time zones, taxonomy and policy, LLM strict-schema validation/retry-once/needs-review fallback, retry/backoff and API timeout handling, mocked LLM responses, triage lifecycle and send failures, audit-log entries for triage/approval/rejection decisions, digest/scheduler edge cases, API/CSRF behavior, MCP stdio gateway and error propagation, env-only OAuth/MCP token handling, and mocked Google OAuth/REST parsing. Last local run: **107 passed** on Python 3.12.10 (Windows). CI runs the same pytest command on Python 3.12 on Ubuntu.
 
 ## Known limitations
 
-- Live Google OAuth, Gmail, and Google Calendar calls, and real hosted-LLM calls, have not been exercised against live services in this environment; only mocks/unit tests and the bundled demo workspace were run.
+- Live Google OAuth, Gmail, and Google Calendar calls, and real hosted-LLM calls, have not been exercised against live services in this environment; only mocks/unit tests and the bundled demo workspace were run. Rate-limit/backoff behavior is therefore verified with mocked responses (429/5xx/timeouts/`Retry-After`), not against production quotas.
+- Retry/backoff caps total attempts and delay (`API_RETRY_*`); sends are intentionally never auto-retried, so a timed-out send remains for the human to inspect and retry from the dashboard.
+- The decision audit log (`data/logs/decisions.jsonl`) is local, append-only JSONL without signing, rotation, or tamper protection.
 - The benchmark uses a synthetic corpus, the offline heuristic engine, a modeled manual baseline, and a single machine/run. See [Benchmark caveats](#what-is-and-is-not-measured).
 - The app is a single-user local tool: localhost binding only, no login/multi-user isolation. Do not expose it publicly.
 - Attachments are not downloaded or processed; message bodies are reduced to plain text, with HTML converted to text and the result capped at 12,000 characters.

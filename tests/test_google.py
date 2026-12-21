@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import base64
+import json
 from datetime import datetime, timezone
 from email import message_from_string
 from email.header import decode_header, make_header
+from typing import Any
 
 import pytest
 
+from inboxpilot.config import Settings
 from inboxpilot.gateway.base import WorkspaceError
 from inboxpilot.gateway.google import (
+    GMAIL_SCOPES,
+    GmailRestBackend,
     build_digest_mime,
     build_reply_mime,
     decode_header_value,
@@ -217,3 +222,234 @@ def test_parse_calendar_event_variants():
     assert parse_calendar_event({"id": "evt-3", "status": "cancelled", "start": {"date": "2026-12-25"}, "end": {"date": "2026-12-26"}}) is None
     assert parse_calendar_event({"id": "evt-4", "start": {}, "end": {}}) is None
     assert parse_calendar_event({"id": "evt-5", "start": {"dateTime": "x"}, "end": {"dateTime": "y"}})["title"] == "(no title)"
+
+
+class _FakeHttpError(Exception):
+    def __init__(self, status: int, message: str = "boom", *, retry_after: str | None = None):
+        super().__init__(message)
+        self.status_code = status
+        self.content = json.dumps({"error": {"message": message}}).encode("utf-8")
+        self.resp = {"retry-after": retry_after} if retry_after is not None else {}
+
+
+def _patch_google(monkeypatch, HttpError=_FakeHttpError, Credentials=object):
+    monkeypatch.setattr(
+        "inboxpilot.gateway.google._lazy_google",
+        lambda: (object, Credentials, object, object, HttpError),
+    )
+
+
+def _fast_settings(tmp_path, **overrides):
+    defaults = dict(
+        data_dir=tmp_path,
+        api_retry_attempts=3,
+        api_retry_base_delay=1.0,
+        api_retry_max_delay=8.0,
+        api_retry_jitter=0.0,
+    )
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def test_google_api_call_retries_429_using_retry_after(tmp_path, monkeypatch):
+    _patch_google(monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr("inboxpilot.gateway.google.time.sleep", sleeps.append)
+    backend = GmailRestBackend(_fast_settings(tmp_path))
+    attempts = 0
+
+    def flaky():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _FakeHttpError(429, "rate limit exceeded", retry_after="2")
+        return {"ok": True}
+
+    assert backend._call("test call", flaky) == {"ok": True}
+    assert attempts == 2
+    assert sleeps == [2.0]
+
+
+def test_google_api_call_retries_5xx_and_timeouts_with_backoff(tmp_path, monkeypatch):
+    _patch_google(monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr("inboxpilot.gateway.google.time.sleep", sleeps.append)
+    backend = GmailRestBackend(_fast_settings(tmp_path))
+    attempts = 0
+
+    def flaky():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise _FakeHttpError(503, "backend unavailable")
+        if attempts == 2:
+            raise TimeoutError("read timed out")
+        return {"ok": True}
+
+    assert backend._call("test call", flaky) == {"ok": True}
+    assert attempts == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_google_api_call_does_not_retry_client_errors_and_exhausts_safely(tmp_path, monkeypatch):
+    _patch_google(monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr("inboxpilot.gateway.google.time.sleep", sleeps.append)
+    backend = GmailRestBackend(_fast_settings(tmp_path))
+
+    attempts = 0
+
+    def bad_request():
+        nonlocal attempts
+        attempts += 1
+        raise _FakeHttpError(400, "invalid payload")
+
+    with pytest.raises(WorkspaceError, match="test call: invalid payload"):
+        backend._call("test call", bad_request)
+    assert attempts == 1
+    assert sleeps == []
+
+    attempts = 0
+
+    def always_down():
+        nonlocal attempts
+        attempts += 1
+        raise _FakeHttpError(500, "upstream exploded")
+
+    with pytest.raises(WorkspaceError, match="test call: upstream exploded"):
+        backend._call("test call", always_down)
+    assert attempts == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_send_digest_is_never_automatically_retried(tmp_path, monkeypatch):
+    _patch_google(monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr("inboxpilot.gateway.google.time.sleep", sleeps.append)
+    backend = GmailRestBackend(_fast_settings(tmp_path))
+    calls: list[int] = []
+
+    class _Exec:
+        def execute(self):
+            calls.append(1)
+            raise _FakeHttpError(503, "temporarily unavailable")
+
+    class _Messages:
+        def send(self, **kwargs):
+            return _Exec()
+
+    class _Users:
+        def messages(self):
+            return _Messages()
+
+    class _Service:
+        def users(self):
+            return _Users()
+
+    backend._service = _Service()
+    monkeypatch.setattr(backend, "get_profile", lambda: {"email": "owner@example.com", "name": "Owner"})
+    with pytest.raises(WorkspaceError, match="Gmail digest send: temporarily unavailable"):
+        backend.send_digest(subject="Digest", html="<p>Hello</p>", text="Hello")
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+class _FakeCredentials:
+    calls: list[str] = []
+
+    def __init__(self, info: dict[str, Any]):
+        self.info = info
+        self.valid = True
+        self.expired = False
+        self.refresh_token = info.get("refresh_token")
+        self.scopes = list(GMAIL_SCOPES)
+
+    @classmethod
+    def from_authorized_user_info(cls, info, scopes):
+        cls.calls.append("from_authorized_user_info")
+        assert scopes == GMAIL_SCOPES
+        return cls(dict(info))
+
+    @classmethod
+    def from_authorized_user_file(cls, path, scopes):
+        cls.calls.append("from_authorized_user_file")
+        raise AssertionError("token file should not be read when env token is set")
+
+    def to_json(self) -> str:
+        return json.dumps(self.info)
+
+
+def test_oauth_token_is_loaded_from_environment_without_writing_a_file(tmp_path, monkeypatch):
+    _FakeCredentials.calls = []
+    _patch_google(monkeypatch, Credentials=_FakeCredentials)
+    token_path = tmp_path / "data" / "token.json"
+    settings = _fast_settings(
+        tmp_path,
+        google_token_file=token_path,
+        google_oauth_token_json=json.dumps({"refresh_token": "env-refresh", "client_id": "cid"}),
+    )
+    backend = GmailRestBackend(settings)
+    first = backend._load_credentials()
+    second = backend._load_credentials()
+    assert first is second
+    assert first.info["refresh_token"] == "env-refresh"
+    assert _FakeCredentials.calls == ["from_authorized_user_info"]
+    assert not token_path.exists()
+
+    bad = GmailRestBackend(settings.with_overrides(google_oauth_token_json="{not-json"))
+    with pytest.raises(WorkspaceError, match="GOOGLE_OAUTH_TOKEN_JSON"):
+        bad._load_credentials()
+
+
+def test_oauth_refresh_is_retried_on_transient_failure(tmp_path, monkeypatch):
+    _patch_google(monkeypatch, Credentials=_FakeCredentials)
+    sleeps: list[float] = []
+    monkeypatch.setattr("inboxpilot.gateway.google.time.sleep", sleeps.append)
+
+    class _ExpiringCredentials(_FakeCredentials):
+        attempts = 0
+
+        def __init__(self, info):
+            super().__init__(info)
+            self.valid = False
+            self.expired = True
+
+        def refresh(self, request):
+            type(self).attempts += 1
+            if type(self).attempts == 1:
+                raise TimeoutError("token endpoint timed out")
+            self.valid = True
+            self.expired = False
+
+    monkeypatch.setattr(
+        "inboxpilot.gateway.google._lazy_google",
+        lambda: (object, _ExpiringCredentials, object, object, _FakeHttpError),
+    )
+    token_path = tmp_path / "data" / "token.json"
+    settings = _fast_settings(
+        tmp_path,
+        google_token_file=token_path,
+        google_oauth_token_json=json.dumps({"refresh_token": "r", "client_id": "c"}),
+    )
+    creds = GmailRestBackend(settings)._load_credentials()
+    assert creds.valid is True
+    assert _ExpiringCredentials.attempts == 2
+    assert sleeps == [1.0]
+    assert not token_path.exists()
+
+
+def test_settings_read_oauth_and_retry_values_from_env(monkeypatch):
+    monkeypatch.setenv("GOOGLE_OAUTH_TOKEN_JSON", '{"refresh_token": "env-refresh"}')
+    monkeypatch.setenv("GOOGLE_CREDENTIALS_JSON", '{"installed": {"client_id": "cid"}}')
+    monkeypatch.setenv("API_RETRY_ATTEMPTS", "5")
+    monkeypatch.setenv("API_RETRY_BASE_DELAY", "0.25")
+    monkeypatch.setenv("API_RETRY_MAX_DELAY", "4")
+    monkeypatch.setenv("API_RETRY_JITTER", "0.1")
+    settings = Settings.from_env()
+    assert settings.google_oauth_token_json == '{"refresh_token": "env-refresh"}'
+    assert settings.google_credentials_json == '{"installed": {"client_id": "cid"}}'
+    policy = settings.retry_policy
+    assert policy.attempts == 5
+    assert policy.base_delay == 0.25
+    assert policy.max_delay == 4.0
+    assert policy.jitter == 0.1

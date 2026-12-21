@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Priority = Literal["high", "normal", "low"]
 DraftStatus = Literal["pending", "sent", "rejected"]
 DigestStatus = Literal["preview", "sent", "failed"]
+AllowedLabel = Literal["Action Needed", "Meeting", "Finance", "Newsletter", "FYI", "Personal"]
 
 
 class EmailMessage(BaseModel):
@@ -60,6 +61,53 @@ class Analysis(BaseModel):
     routine: bool = False
     priority: Priority = "normal"
     reason: str = ""
+    # Internal safety flag: the model output was unusable even after one
+    # corrective retry, so the item must be reviewed by a human.
+    needs_review: bool = False
+
+
+class AnalysisPayload(BaseModel):
+    """Strict schema for one LLM triage response.
+
+    Extra keys, missing keys, non-boolean flags, out-of-range confidence, and
+    labels outside the six-label taxonomy are rejected. The LLM engine retries
+    once with correction feedback and otherwise marks the item for human review.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    label: AllowedLabel
+    confidence: float = Field(ge=0.0, le=1.0)
+    summary: str = Field(min_length=1, max_length=260)
+    needs_reply: bool
+    routine: bool
+    priority: Priority
+    reason: str = Field(min_length=1, max_length=300)
+
+    @field_validator("summary", "reason", mode="before")
+    @classmethod
+    def _non_blank(cls, value: object) -> object:
+        if isinstance(value, str):
+            value = " ".join(value.split())
+            if not value:
+                raise ValueError("must not be blank")
+        return value
+
+
+class DraftPayload(BaseModel):
+    """Strict schema for one LLM draft response."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    subject: str = Field(min_length=1, max_length=300)
+    body: str = Field(min_length=20, max_length=4000)
+
+    @field_validator("subject", "body", mode="before")
+    @classmethod
+    def _strip(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 class TimeSlot(BaseModel):

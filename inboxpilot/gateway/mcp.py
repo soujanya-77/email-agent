@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import re
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -25,7 +27,23 @@ from mcp.client.stdio import stdio_client
 
 from ..config import BASE_DIR, Settings
 from ..models import EmailMessage
+from ..retry import is_retryable_status, retry_after_from_error
 from .base import WorkspaceError, WorkspaceGateway
+
+logger = logging.getLogger("inboxpilot.gateway.mcp")
+
+
+class RetryableMCPError(WorkspaceError):
+    """Transport/protocol failure from an MCP session (safe to retry for reads)."""
+
+
+# Tools that are safe to retry after a transient MCP/transport failure. Send
+# and draft-creation tools are intentionally excluded to avoid duplicate
+# emails/drafts when a timeout happens after the server acted.
+RETRYABLE_MCP_TOOLS = frozenset(
+    {"get_profile", "list_messages", "list_events", "apply_label", "update_draft", "delete_draft"}
+)
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 REQUIRED_GMAIL_TOOLS = (
     "get_profile",
@@ -50,6 +68,20 @@ class MCPServerSpec:
     tools: dict[str, str] = field(default_factory=dict)
 
 
+def _expand_env_refs(value: str) -> str:
+    """Expand ``${VAR}`` references from the process environment, never literals."""
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in os.environ:
+            raise WorkspaceError(
+                f"MCP config references environment variable '{name}', but it is not set."
+            )
+        return os.environ[name]
+
+    return _ENV_REF.sub(replace, value)
+
+
 def _runtime_env(settings: Settings) -> dict[str, str]:
     env = dict(os.environ)
     settings.ensure_dirs()
@@ -62,6 +94,8 @@ def _runtime_env(settings: Settings) -> dict[str, str]:
             "TIMEZONE": settings.timezone,
             "GOOGLE_CREDENTIALS_FILE": str(settings.google_credentials_file.resolve()),
             "GOOGLE_TOKEN_FILE": str(settings.google_token_file.resolve()),
+            "GOOGLE_OAUTH_TOKEN_JSON": settings.google_oauth_token_json,
+            "GOOGLE_CREDENTIALS_JSON": settings.google_credentials_json,
             "GOOGLE_CALENDAR_ID": settings.google_calendar_id,
             "GMAIL_LABEL_PREFIX": settings.gmail_label_prefix,
             "GMAIL_FETCH_LIMIT": str(settings.gmail_fetch_limit),
@@ -104,21 +138,41 @@ def load_server_specs(settings: Settings) -> dict[str, MCPServerSpec]:
             if not isinstance(override, dict):
                 raise WorkspaceError(f"MCP config entry '{name}' must be an object.")
             if override.get("command"):
-                specs[name].command = str(override["command"])
-                specs[name].args = [str(a) for a in override.get("args", [])]
-                specs[name].cwd = str(override.get("cwd") or BASE_DIR)
+                specs[name].command = _expand_env_refs(str(override["command"]))
+                specs[name].args = [_expand_env_refs(str(a)) for a in override.get("args", [])]
+                specs[name].cwd = _expand_env_refs(str(override.get("cwd") or BASE_DIR))
                 # A custom command needs an explicit environment, not our -m layout.
-                merged = dict(override.get("env") or {})
-                merged.setdefault("INBOXPILOT_DATA_DIR", base_env["INBOXPILOT_DATA_DIR"])
-                merged.setdefault("WORKSPACE_MODE", base_env["WORKSPACE_MODE"])
-                merged.setdefault("OWNER_NAME", base_env["OWNER_NAME"])
-                merged.setdefault("OWNER_EMAIL", base_env["OWNER_EMAIL"])
-                merged.setdefault("TIMEZONE", base_env["TIMEZONE"])
+                # Secret values should be referenced as ${VAR} and resolved from
+                # the process environment at launch time.
+                merged = {
+                    str(k): _expand_env_refs(str(v))
+                    for k, v in (override.get("env") or {}).items()
+                }
+                for key in (
+                    "INBOXPILOT_DATA_DIR",
+                    "WORKSPACE_MODE",
+                    "OWNER_NAME",
+                    "OWNER_EMAIL",
+                    "TIMEZONE",
+                    "GOOGLE_CREDENTIALS_FILE",
+                    "GOOGLE_TOKEN_FILE",
+                    "GOOGLE_CALENDAR_ID",
+                ):
+                    if base_env.get(key) is not None:
+                        merged.setdefault(key, base_env[key])
+                for secret_key in ("GOOGLE_OAUTH_TOKEN_JSON", "GOOGLE_CREDENTIALS_JSON"):
+                    if base_env.get(secret_key):
+                        merged.setdefault(secret_key, base_env[secret_key])
                 merged.setdefault("PYTHONIOENCODING", "utf-8")
-                specs[name].env = {str(k): str(v) for k, v in merged.items()}
+                specs[name].env = merged
             else:
                 env = dict(base_env)
-                env.update({str(k): str(v) for k, v in (override.get("env") or {}).items()})
+                env.update(
+                    {
+                        str(k): _expand_env_refs(str(v))
+                        for k, v in (override.get("env") or {}).items()
+                    }
+                )
                 specs[name].env = env
             if override.get("tools"):
                 specs[name].tools = {str(k): str(v) for k, v in override["tools"].items()}
@@ -237,7 +291,7 @@ class _MCPConnection:
                 raise
             if isinstance(exc, GeneratorExit):
                 raise
-            raise WorkspaceError(f"{self.spec.name}.{tool} failed: {_flatten_error(exc)}") from exc
+            raise RetryableMCPError(f"{self.spec.name}.{tool} failed: {_flatten_error(exc)}") from exc
         try:
             return _unwrap_tool_result(result)
         except WorkspaceError as exc:
@@ -294,17 +348,73 @@ class McpWorkspaceGateway(WorkspaceGateway):
         self._calendar = None
         self._gmail = None
 
-    async def _gmail_call(self, logical_name: str, arguments: dict[str, Any]) -> Any:
+    def _retry_policy(self):
+        policy = getattr(self.settings, "retry_policy", None)
+        if policy is None:
+            from ..retry import RetryPolicy
+
+            return RetryPolicy()
+        return policy
+
+    @staticmethod
+    def _error_status(exc: BaseException) -> int | None:
+        status = getattr(exc, "status_code", None)
+        if status is not None:
+            return int(status)
+        text = str(exc)
+        # MCP ToolError messages include the upstream status when available.
+        match = re.search(r"\b(?:HTTP\s*)?(4\d\d|5\d\d)\b", text)
+        return int(match.group(1)) if match else None
+
+    async def _gmail_call(
+        self, logical_name: str, arguments: dict[str, Any], *, retryable: bool | None = None
+    ) -> Any:
         if self._gmail is None:
             raise WorkspaceError("Gmail MCP server is not connected.")
         async with self._gmail_lock:
-            return await self._gmail.call(logical_name, arguments)
+            return await self._call_with_retry(self._gmail, logical_name, arguments, retryable)
 
-    async def _calendar_call(self, logical_name: str, arguments: dict[str, Any]) -> Any:
+    async def _calendar_call(
+        self, logical_name: str, arguments: dict[str, Any], *, retryable: bool | None = None
+    ) -> Any:
         if self._calendar is None:
             raise WorkspaceError("Calendar MCP server is not connected.")
         async with self._calendar_lock:
-            return await self._calendar.call(logical_name, arguments)
+            return await self._call_with_retry(self._calendar, logical_name, arguments, retryable)
+
+    async def _call_with_retry(
+        self,
+        connection: _MCPConnection,
+        logical_name: str,
+        arguments: dict[str, Any],
+        retryable: bool | None = None,
+    ) -> Any:
+        policy = self._retry_policy()
+        if retryable is None:
+            retryable = logical_name in RETRYABLE_MCP_TOOLS
+        attempts = max(1, policy.attempts) if retryable else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return await connection.call(logical_name, arguments)
+            except WorkspaceError as exc:
+                if attempt >= attempts:
+                    raise
+                status = self._error_status(exc)
+                transient = isinstance(exc, RetryableMCPError)
+                if not transient and (status is None or not is_retryable_status(status)):
+                    raise
+                delay = policy.delay(attempt, retry_after_from_error(exc))
+                logger.warning(
+                    "MCP %s.%s failed (%s); retrying in %.2fs (attempt %d/%d)",
+                    connection.spec.name,
+                    logical_name,
+                    exc,
+                    delay,
+                    attempt,
+                    attempts,
+                )
+                await asyncio.sleep(delay)
+        raise WorkspaceError(f"MCP {connection.spec.name}.{logical_name} failed after retries.")
 
     async def fetch_emails(self, limit: int = 50) -> list[EmailMessage]:
         raw = await self._gmail_call("list_messages", {"limit": limit})

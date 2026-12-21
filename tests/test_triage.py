@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from inboxpilot.audit import draft_input_hash, email_input_hash
 from inboxpilot.fixtures import build_demo_emails, build_demo_events, ground_truth_by_email_id
 from inboxpilot.gateway.base import WorkspaceError, WorkspaceGateway
-from inboxpilot.llm import HeuristicEngine
+from inboxpilot.llm import HeuristicEngine, LLMOutputError
 from inboxpilot.models import Analysis, DraftContent, EmailMessage
 from inboxpilot.store import Store
+from inboxpilot.taxonomy import LABEL_NAMES
 from inboxpilot.triage import DraftStateError, TriageService
 
 from conftest import SIM_NOW, TZ, make_email
@@ -370,6 +374,10 @@ async def test_failed_send_keeps_draft_pending_and_records_error(tmp_path):
     assert sent.status == "sent"
     assert sent.error is None
     assert sent.sent_at is not None
+    send_entries = [e for e in service.audit.entries() if e["action"] == "send_approved"]
+    assert [e["outcome"] for e in send_entries] == ["failed", "sent"]
+    assert "temporarily unavailable" in send_entries[0]["details"]["error"]
+    assert send_entries[1]["details"]["provider_message_id"] == sent.provider_message_id
 
 
 async def test_triage_can_run_again_after_drafts_are_handled(tmp_path):
@@ -382,3 +390,173 @@ async def test_triage_can_run_again_after_drafts_are_handled(tmp_path):
     assert rerun.newly_processed == 0
     assert len(gateway.sent) == 1
     assert len(service.store.list_drafts(limit=200)) == 11
+
+
+async def test_run_writes_an_audit_entry_for_every_triage_decision(tmp_path):
+    gateway = _fixture_gateway()
+    service = _service(tmp_path, gateway)
+    await service.run(limit=50)
+
+    log_path = tmp_path / "logs" / "decisions.jsonl"
+    assert log_path.exists()
+    raw_lines = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(raw_lines) == 50
+    for line in raw_lines:
+        entry = json.loads(line)
+        for key in ("timestamp", "input_hash", "label", "confidence", "action", "outcome"):
+            assert key in entry, key
+        assert len(entry["input_hash"]) == 64
+        assert entry["label"] in LABEL_NAMES
+        assert 0.0 <= entry["confidence"] <= 1.0
+
+    entries = service.audit.entries()
+    by_email = {entry["email_id"]: entry for entry in entries}
+    emails = service.store.list_emails(limit=50)
+    assert len(emails) == 50
+    for email in emails:
+        entry = by_email[email.id]
+        assert entry["input_hash"] == email_input_hash(email)
+        assert entry["label"] == email.label
+        assert entry["confidence"] == round(email.confidence, 4)
+        assert entry["actor"] == "triage"
+        assert entry["reason"] == email.reason
+        if email.draft_id:
+            assert entry["action"] == "draft_created"
+            assert entry["outcome"] == "pending_approval"
+            assert entry["draft_id"] == email.draft_id
+        elif email.needs_human:
+            assert entry["action"] == "needs_human_review"
+            assert entry["outcome"] == "queued_for_review"
+            assert entry["draft_id"] is None
+        else:
+            assert entry["action"] == "labeled"
+            assert entry["draft_id"] is None
+    counts = Counter(entry["action"] for entry in entries)
+    assert counts == {"draft_created": 11, "needs_human_review": 25, "labeled": 14}
+
+    # Idempotent re-run appends nothing because no new decisions are made.
+    rerun = await service.run(limit=50)
+    assert rerun.newly_processed == 0
+    assert len(service.audit.entries()) == 50
+    assert len([line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]) == 50
+
+
+async def test_edit_approve_reject_append_audit_entries(tmp_path):
+    emails = [
+        make_email(email_id="audit-1", subject="Quick coffee chat?"),
+        make_email(email_id="audit-2", subject="Quick call?"),
+    ]
+    gateway = FakeGateway(emails)
+    engine = _StaticEngine(
+        Analysis(label="Meeting", summary="Quick chat", needs_reply=True, routine=True, priority="normal")
+    )
+    service = _service(tmp_path, gateway, engine)
+    result = await service.run(limit=10)
+    assert result.drafts_created == 2
+    drafts = service.store.list_drafts(status="pending", limit=10)
+    first, second = drafts[0], drafts[1]
+
+    edited = await service.update_draft(
+        first.id,
+        subject="Re: Coffee chat (edited)",
+        body="Hi Arjun,\n\nEdited body before approval works well.\n\nBest,\nSoujanya",
+    )
+    await service.approve_draft(first.id)
+    await service.reject_draft(second.id)
+
+    entries = service.audit.entries()
+    actions = [entry["action"] for entry in entries]
+    assert actions == [
+        "draft_created",
+        "draft_created",
+        "draft_edited",
+        "send_approved",
+        "send_rejected",
+    ]
+    assert all(entry["label"] == "Meeting" for entry in entries)
+    assert all(entry["confidence"] == 0.7 for entry in entries)
+
+    edit_entry, approve_entry, reject_entry = entries[2:]
+    assert edit_entry["input_hash"] == draft_input_hash(edited)
+    assert edit_entry["actor"] == "human"
+    assert edit_entry["outcome"] == "pending_approval"
+    assert approve_entry["input_hash"] == draft_input_hash(edited)
+    assert approve_entry["outcome"] == "sent"
+    assert approve_entry["draft_id"] == first.id
+    assert approve_entry["actor"] == "human"
+    assert approve_entry["details"]["edited_by_user"] is True
+    assert approve_entry["details"]["provider_message_id"]
+    assert reject_entry["input_hash"] == draft_input_hash(second)
+    assert reject_entry["outcome"] == "rejected"
+    assert reject_entry["draft_id"] == second.id
+    assert reject_entry["details"]["provider_draft_deleted"] is True
+
+
+async def test_needs_review_analysis_is_never_drafted_and_is_audited(tmp_path):
+    class _NeedsReviewEngine:
+        name = "needs-review-engine"
+
+        def __init__(self):
+            self.draft_calls = 0
+
+        async def analyze(self, email, *, now, tz_name):
+            return Analysis(
+                label="Meeting",
+                confidence=0.2,
+                summary="Unvalidated",
+                needs_reply=True,
+                routine=True,
+                priority="high",
+                reason="Needs review — LLM analysis output failed validation",
+                needs_review=True,
+            )
+
+        async def draft_reply(self, email, analysis, context):
+            self.draft_calls += 1
+            return DraftContent(subject="Re: should not happen", body="This body must never be used at all.")
+
+    gateway = FakeGateway([make_email(email_id="review-1")])
+    engine = _NeedsReviewEngine()
+    service = _service(tmp_path, gateway, engine)
+    result = await service.run(limit=10)
+    assert result.drafts_created == 0
+    assert engine.draft_calls == 0
+    assert gateway.drafts == {}
+    saved = service.store.get_email("review-1")
+    assert saved.label == "FYI"
+    assert saved.routine is False
+    assert saved.needs_reply is False
+    assert saved.needs_human is True
+    assert "failed validation" in saved.reason
+
+    entry = service.audit.entries()[-1]
+    assert entry["action"] == "fallback_needs_review"
+    assert entry["outcome"] == "queued_for_review"
+    assert entry["label"] == "FYI"
+    assert entry["confidence"] == 0.2
+    assert entry["details"]["needs_review"] is True
+    assert entry["details"]["routine"] is False
+
+
+async def test_invalid_llm_draft_escalates_instead_of_creating_a_draft(tmp_path):
+    class _InvalidDraftEngine(_StaticEngine):
+        async def draft_reply(self, email, analysis, context):
+            raise LLMOutputError("LLM draft output failed validation: body too short")
+
+    gateway = FakeGateway([make_email(email_id="bad-draft-1")])
+    engine = _InvalidDraftEngine(
+        Analysis(label="Meeting", summary="Quick chat", needs_reply=True, routine=True, priority="normal")
+    )
+    service = _service(tmp_path, gateway, engine)
+    result = await service.run(limit=10)
+    assert result.drafts_created == 0
+    assert gateway.drafts == {}
+    saved = service.store.get_email("bad-draft-1")
+    assert saved.label == "Meeting"
+    assert saved.routine is False
+    assert saved.needs_human is True
+    assert "failed validation" in saved.reason
+    entry = service.audit.entries()[-1]
+    assert entry["action"] == "needs_human_review"
+    assert entry["outcome"] == "queued_for_review"
+    assert "failed validation" in entry["reason"]

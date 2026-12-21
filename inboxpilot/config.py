@@ -9,6 +9,8 @@ from typing import Literal
 
 from dotenv import load_dotenv
 
+from .retry import RetryPolicy
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -67,6 +69,12 @@ class Settings:
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: float = 30.0
 
+    # Shared retry/backoff policy for LLM, Gmail/Calendar, and MCP API calls.
+    api_retry_attempts: int = 3
+    api_retry_base_delay: float = 0.5
+    api_retry_max_delay: float = 8.0
+    api_retry_jitter: float = 0.15
+
     digest_hour: int = 8
     digest_minute: int = 0
     digest_window_hours: int = 24
@@ -77,6 +85,10 @@ class Settings:
 
     google_credentials_file: Path = field(default_factory=lambda: _resolve_path("data/credentials.json"))
     google_token_file: Path = field(default_factory=lambda: _resolve_path("data/token.json"))
+    # Secrets can come from the environment instead of files. The token JSON
+    # is an authorized-user JSON document (access_token/refresh_token/client).
+    google_credentials_json: str = ""
+    google_oauth_token_json: str = ""
     google_calendar_id: str = "primary"
     gmail_label_prefix: str = "InboxPilot"
     gmail_fetch_limit: int = 50
@@ -110,6 +122,10 @@ class Settings:
             llm_base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").strip(),
             llm_model=os.getenv("LLM_MODEL", "gpt-4o-mini").strip(),
             llm_timeout_seconds=_env_float("LLM_TIMEOUT_SECONDS", 30.0),
+            api_retry_attempts=max(1, min(10, _env_int("API_RETRY_ATTEMPTS", 3))),
+            api_retry_base_delay=max(0.0, _env_float("API_RETRY_BASE_DELAY", 0.5)),
+            api_retry_max_delay=max(0.0, _env_float("API_RETRY_MAX_DELAY", 8.0)),
+            api_retry_jitter=max(0.0, min(1.0, _env_float("API_RETRY_JITTER", 0.15))),
             digest_hour=max(0, min(23, _env_int("DIGEST_HOUR", 8))),
             digest_minute=max(0, min(59, _env_int("DIGEST_MINUTE", 0))),
             digest_window_hours=max(1, _env_int("DIGEST_WINDOW_HOURS", 24)),
@@ -118,6 +134,8 @@ class Settings:
             port=_env_int("PORT", 8000),
             google_credentials_file=_resolve_path(credentials),
             google_token_file=_resolve_path(token),
+            google_credentials_json=os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip(),
+            google_oauth_token_json=os.getenv("GOOGLE_OAUTH_TOKEN_JSON", "").strip(),
             google_calendar_id=os.getenv("GOOGLE_CALENDAR_ID", "primary").strip() or "primary",
             gmail_label_prefix=os.getenv("GMAIL_LABEL_PREFIX", "InboxPilot").strip(),
             gmail_fetch_limit=max(1, min(500, _env_int("GMAIL_FETCH_LIMIT", 50))),
@@ -134,6 +152,19 @@ class Settings:
     @property
     def db_path(self) -> Path:
         return self.data_dir / "inboxpilot.db"
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        return RetryPolicy(
+            attempts=self.api_retry_attempts,
+            base_delay=self.api_retry_base_delay,
+            max_delay=self.api_retry_max_delay,
+            jitter=self.api_retry_jitter,
+        )
+
+    @property
+    def decision_log_path(self) -> Path:
+        return self.data_dir / "logs" / "decisions.jsonl"
 
     @property
     def demo_workspace_path(self) -> Path:

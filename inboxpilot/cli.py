@@ -105,7 +105,12 @@ def cmd_auth(args: argparse.Namespace) -> int:
         print(f"Authentication failed: {exc}", file=sys.stderr)
         return 1
     print(f"Connected Google account: {profile.get('email', '(unknown)')}")
-    print(f"Token saved to {settings.google_token_file}")
+    if profile.get("token_storage") == "env":
+        print("GOOGLE_OAUTH_TOKEN_JSON is set; token was not written to disk.")
+        print("If Google rotated the refresh token, update GOOGLE_OAUTH_TOKEN_JSON in your environment.")
+    else:
+        print(f"Token saved to {settings.google_token_file} (gitignored).")
+        print("For environment-only storage, put that JSON into GOOGLE_OAUTH_TOKEN_JSON and delete the file.")
     print("Next: set WORKSPACE_MODE=google in .env and restart the dashboard.")
     return 0
 

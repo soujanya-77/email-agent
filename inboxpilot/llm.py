@@ -8,6 +8,7 @@ network call or API key.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -16,8 +17,18 @@ from email.utils import parseaddr
 from typing import Any, Protocol
 
 import httpx
+from pydantic import ValidationError
 
-from .models import Analysis, DraftContent, EmailMessage, ReplyContext, format_slot
+from .models import (
+    Analysis,
+    AnalysisPayload,
+    DraftContent,
+    DraftPayload,
+    EmailMessage,
+    ReplyContext,
+    format_slot,
+)
+from .retry import RetryPolicy, is_retryable_status, retry_after_seconds
 from .scheduling import get_tz, parse_proposed_time
 from .taxonomy import (
     LABEL_BY_NAME,
@@ -47,6 +58,10 @@ FREE_MAIL_DOMAINS = {
 
 class LLMError(RuntimeError):
     """The LLM call failed or returned an unusable answer."""
+
+
+class LLMOutputError(LLMError):
+    """The LLM responded, but its payload failed strict validation."""
 
 
 class TriageEngine(Protocol):
@@ -683,7 +698,37 @@ def _extract_json_object(text: str) -> dict[str, Any]:
                 return parsed
         except json.JSONDecodeError:
             pass
-    raise LLMError("The LLM response was not a valid JSON object.")
+    raise LLMOutputError("The LLM response was not a valid JSON object.")
+
+
+def _validation_feedback(exc: Exception, data: dict[str, Any] | None = None) -> str:
+    if isinstance(exc, ValidationError):
+        parts: list[str] = []
+        for error in exc.errors():
+            loc = ".".join(str(piece) for piece in error.get("loc", ()))
+            if loc == "label" and data is not None:
+                parts.append(
+                    f"unknown label {data.get('label')!r}; allowed labels: {', '.join(LABEL_NAMES)}"
+                )
+            else:
+                parts.append(f"{loc or 'payload'}: {error.get('msg', 'invalid')}")
+        return "; ".join(parts)[:300]
+    return re.sub(r"\s+", " ", str(exc))[:300]
+
+
+def _needs_review_analysis(reason: str) -> Analysis:
+    detail = re.sub(r"\s+", " ", str(reason or "")).strip()
+    detail = detail[:220] if detail else "model output failed validation"
+    return Analysis(
+        label="FYI",
+        confidence=0.0,
+        summary="Needs human review: the model response could not be validated.",
+        needs_reply=False,
+        routine=False,
+        priority="normal",
+        reason=f"Needs review — {detail}",
+        needs_review=True,
+    )
 
 
 class OpenAICompatibleEngine:
@@ -697,6 +742,7 @@ class OpenAICompatibleEngine:
         model: str = "gpt-4o-mini",
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        retry_policy: RetryPolicy | None = None,
     ):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
@@ -704,11 +750,12 @@ class OpenAICompatibleEngine:
         self.timeout = timeout
         self.name = f"llm:{model}"
         self._transport = transport
+        self.retry_policy = retry_policy or RetryPolicy()
 
     async def _chat_json(self, system: str, user: str) -> dict[str, Any]:
         if not self.api_key:
             raise LLMError("LLM_API_KEY is not configured.")
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.model,
             "temperature": 0.1,
             "response_format": {"type": "json_object"},
@@ -721,31 +768,75 @@ class OpenAICompatibleEngine:
         client_kwargs: dict[str, Any] = {"timeout": self.timeout}
         if self._transport is not None:
             client_kwargs["transport"] = self._transport
-        try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                response = await client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
-                if response.status_code == 400 and "response_format" in response.text:
-                    payload.pop("response_format", None)
-                    response = await client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
-                response.raise_for_status()
-                data = response.json()
-        except httpx.HTTPStatusError as exc:
-            detail = exc.response.text[:200] if exc.response is not None else str(exc)
-            raise LLMError(f"LLM request failed ({exc.response.status_code}): {detail}") from exc
-        except httpx.HTTPError as exc:
-            raise LLMError(f"LLM request failed: {exc}") from exc
+        policy = self.retry_policy
+        attempts = max(1, policy.attempts)
+        data: Any = None
+        for attempt in range(1, attempts + 1):
+            try:
+                async with httpx.AsyncClient(**client_kwargs) as client:
+                    response = await client.post(
+                        f"{self.base_url}/chat/completions", json=payload, headers=headers
+                    )
+                    if (
+                        response.status_code == 400
+                        and "response_format" in payload
+                        and "response_format" in response.text.lower()
+                    ):
+                        payload.pop("response_format", None)
+                        response = await client.post(
+                            f"{self.base_url}/chat/completions", json=payload, headers=headers
+                        )
+                    response.raise_for_status()
+                    try:
+                        data = response.json()
+                    except ValueError as exc:
+                        raise LLMOutputError("The LLM response body was not valid JSON.") from exc
+                break
+            except httpx.HTTPStatusError as exc:
+                response = exc.response
+                status = response.status_code if response is not None else None
+                detail = response.text[:200] if response is not None else str(exc)
+                if attempt < attempts and is_retryable_status(status):
+                    delay = policy.delay(
+                        attempt,
+                        retry_after_seconds(response.headers) if response is not None else None,
+                    )
+                    logger.warning(
+                        "LLM request failed with HTTP %s; retrying in %.2fs (attempt %d/%d)",
+                        status,
+                        delay,
+                        attempt,
+                        attempts,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise LLMError(f"LLM request failed ({status}): {detail}") from exc
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt < attempts:
+                    delay = policy.delay(attempt)
+                    logger.warning(
+                        "LLM request failed (%s); retrying in %.2fs (attempt %d/%d)",
+                        type(exc).__name__,
+                        delay,
+                        attempt,
+                        attempts,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise LLMError(
+                    f"LLM request failed after {attempt} attempts: {type(exc).__name__}: {exc}"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise LLMError(f"LLM request failed: {exc}") from exc
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise LLMError("The LLM response was missing choices[0].message.content.") from exc
+            raise LLMOutputError("The LLM response was missing choices[0].message.content.") from exc
         if isinstance(content, list):
             content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
         return _extract_json_object(str(content or ""))
 
     async def analyze(self, email: EmailMessage, *, now: datetime, tz_name: str) -> Analysis:
-        # Imported lazily to keep the offline path independent of prompt assembly.
-        from .config import Settings  # noqa: F401  (only for type context)
-
         system = ANALYSIS_SYSTEM_PROMPT.format(
             owner_name="the inbox owner",
             catalog=label_prompt_catalog(),
@@ -758,29 +849,43 @@ class OpenAICompatibleEngine:
             "received_at": email.received_at.isoformat(),
             "body": body,
         }
-        data = await self._chat_json(system, "Classify this email as JSON:\n" + json.dumps(user_payload, ensure_ascii=False))
-        label = normalize_label(str(data.get("label") or ""))
-        if label is None:
-            raise LLMError(f"LLM returned an unknown label: {data.get('label')!r}")
-        try:
-            confidence = float(data.get("confidence", 0.7))
-        except (TypeError, ValueError):
-            confidence = 0.7
-        confidence = max(0.0, min(1.0, confidence))
-        priority_raw = str(data.get("priority") or "normal").lower()
-        priority = priority_raw if priority_raw in {"high", "normal", "low"} else "normal"
-        summary = re.sub(r"\s+", " ", str(data.get("summary") or "").strip())[:260]
-        if not summary:
-            summary = heuristic_summary(email)
-        return Analysis(
-            label=label,
-            confidence=confidence,
-            summary=summary,
-            needs_reply=bool(data.get("needs_reply", False)),
-            routine=bool(data.get("routine", False)),
-            priority=priority,  # type: ignore[arg-type]
-            reason=str(data.get("reason") or "Classified by the configured LLM.").strip()[:300],
-        )
+        user_text = "Classify this email as JSON:\n" + json.dumps(user_payload, ensure_ascii=False)
+        feedback = ""
+        for attempt in (1, 2):
+            prompt = user_text
+            if feedback:
+                prompt += (
+                    "\n\nYour previous answer was rejected by strict schema validation: "
+                    f"{feedback}. Return a corrected JSON object with exactly these keys: "
+                    "label (one of the allowed labels), confidence (0.0-1.0), summary, "
+                    "needs_reply (boolean), routine (boolean), priority (low|normal|high), reason."
+                )
+            data: dict[str, Any] | None = None
+            try:
+                data = await self._chat_json(system, prompt)
+                payload = AnalysisPayload.model_validate(data)
+            except (LLMOutputError, ValidationError) as exc:
+                feedback = _validation_feedback(exc, data)
+                if attempt == 1:
+                    logger.warning(
+                        "LLM analysis output failed validation for %s (%s); retrying once",
+                        email.id,
+                        feedback,
+                    )
+                    continue
+                raise LLMOutputError(f"LLM analysis output failed validation: {feedback}") from exc
+            except LLMError:
+                raise
+            return Analysis(
+                label=payload.label,
+                confidence=payload.confidence,
+                summary=payload.summary,
+                needs_reply=payload.needs_reply,
+                routine=payload.routine,
+                priority=payload.priority,
+                reason=payload.reason,
+            )
+        raise LLMOutputError("LLM analysis output failed validation.")
 
     async def draft_reply(self, email: EmailMessage, analysis: Analysis, context: ReplyContext) -> DraftContent:
         owner_first = _owner_first_name(context.owner_name)
@@ -813,18 +918,47 @@ class OpenAICompatibleEngine:
                 "note": context.note(),
             },
         }
-        data = await self._chat_json(system, "Write the reply as JSON:\n" + json.dumps(payload, ensure_ascii=False))
-        body = str(data.get("body") or "").strip()
-        subject = str(data.get("subject") or reply_subject(email.subject)).strip()
-        if len(body) < 20:
-            raise LLMError("LLM draft was empty or too short.")
-        if len(body) > 4000:
-            raise LLMError("LLM draft was unexpectedly long.")
-        return DraftContent(subject=reply_subject(subject), body=body)
+        user_text = "Write the reply as JSON:\n" + json.dumps(payload, ensure_ascii=False)
+        feedback = ""
+        for attempt in (1, 2):
+            prompt = user_text
+            if feedback:
+                prompt += (
+                    "\n\nYour previous draft was rejected by strict schema validation: "
+                    f"{feedback}. Return a corrected JSON object with exactly these keys: "
+                    "subject (non-empty string) and body (20-4000 characters)."
+                )
+            data: dict[str, Any] | None = None
+            try:
+                data = await self._chat_json(system, prompt)
+                draft_payload = DraftPayload.model_validate(data)
+            except (LLMOutputError, ValidationError) as exc:
+                feedback = _validation_feedback(exc, data)
+                if attempt == 1:
+                    logger.warning(
+                        "LLM draft output failed validation for %s (%s); retrying once",
+                        email.id,
+                        feedback,
+                    )
+                    continue
+                raise LLMOutputError(f"LLM draft output failed validation: {feedback}") from exc
+            except LLMError:
+                raise
+            return DraftContent(
+                subject=reply_subject(draft_payload.subject),
+                body=draft_payload.body,
+            )
+        raise LLMOutputError("LLM draft output failed validation.")
 
 
 class ResilientEngine:
-    """Use the LLM when configured; fall back to the offline engine on failure."""
+    """Use the LLM when configured; fall back safely when it fails.
+
+    Invalid model output (after one corrective retry) is never used for a
+    triage decision: it becomes a human-review item. Transport failures fall
+    back to the deterministic offline engine; invalid drafted output escalates
+    to human review instead of creating a draft.
+    """
 
     def __init__(self, primary: TriageEngine, fallback: HeuristicEngine):
         self.primary = primary
@@ -834,6 +968,13 @@ class ResilientEngine:
     async def analyze(self, email: EmailMessage, *, now: datetime, tz_name: str) -> Analysis:
         try:
             return await self.primary.analyze(email, now=now, tz_name=tz_name)
+        except LLMOutputError as exc:
+            logger.error(
+                "Primary triage engine returned invalid output for %s (%s); escalating to human review",
+                email.id,
+                exc,
+            )
+            return _needs_review_analysis(str(exc))
         except Exception as exc:
             logger.warning("Primary triage engine failed (%s); using offline fallback for %s", exc, email.id)
             return await self.fallback.analyze(email, now=now, tz_name=tz_name)
@@ -841,6 +982,8 @@ class ResilientEngine:
     async def draft_reply(self, email: EmailMessage, analysis: Analysis, context: ReplyContext) -> DraftContent:
         try:
             return await self.primary.draft_reply(email, analysis, context)
+        except LLMOutputError:
+            raise
         except Exception as exc:
             logger.warning("Primary draft engine failed (%s); using offline template for %s", exc, email.id)
             return await self.fallback.draft_reply(email, analysis, context)
@@ -855,6 +998,7 @@ def build_engine(settings: Any) -> TriageEngine:
             base_url=settings.llm_base_url,
             model=settings.llm_model,
             timeout=settings.llm_timeout_seconds,
+            retry_policy=getattr(settings, "retry_policy", None),
         )
         return ResilientEngine(primary, fallback)
     return fallback

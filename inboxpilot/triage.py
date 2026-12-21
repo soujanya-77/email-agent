@@ -9,9 +9,10 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from .audit import DecisionAudit, draft_input_hash, email_input_hash
 from .config import Settings
 from .gateway.base import WorkspaceError, WorkspaceGateway
-from .llm import TriageEngine
+from .llm import LLMError, LLMOutputError, TriageEngine
 from .models import (
     Analysis,
     DraftContent,
@@ -45,12 +46,14 @@ class TriageService:
         gateway: WorkspaceGateway,
         engine: TriageEngine,
         now_fn: Callable[[], datetime] | None = None,
+        audit: DecisionAudit | None = None,
     ):
         self.settings = settings
         self.store = store
         self.gateway = gateway
         self.engine = engine
         self._now = now_fn or (lambda: datetime.now(timezone.utc))
+        self.audit = audit or DecisionAudit(settings.decision_log_path)
         self._run_lock = asyncio.Lock()
 
     # ------------------------------------------------------------- analysis
@@ -60,6 +63,15 @@ class TriageService:
         if label is None:
             label = "FYI"
             analysis.reason = "Unknown label from model; routed to FYI for safety."
+        needs_review = bool(analysis.needs_review)
+        if needs_review:
+            # Strict model validation failed even after one corrective retry:
+            # never draft or rely on a model-proposed label; route to a human.
+            label = "FYI"
+            analysis.needs_review = True
+            analysis.routine = False
+            if not analysis.reason.strip():
+                analysis.reason = "Needs human review: model output could not be validated."
         analysis.label = label
         analysis.confidence = max(0.0, min(1.0, float(analysis.confidence)))
         analysis.summary = _short(analysis.summary, 240) if len(analysis.summary) > 240 else analysis.summary
@@ -76,7 +88,7 @@ class TriageService:
             label, email.subject, email.body, bool(analysis.routine) and not calendar_notice
         )
         routine = allowed
-        if calendar_notice:
+        if calendar_notice and not needs_review:
             analysis.reason = "Calendar invitation or update — no reply draft needed."
         elif analysis.routine and not allowed:
             analysis.reason = f"Routine draft blocked — {guard_reason}"
@@ -106,6 +118,10 @@ class TriageService:
         else:
             needs_human = True
 
+        if needs_review:
+            needs_human = True
+            needs_reply = False
+
         analysis.needs_reply = needs_reply
         analysis.routine = routine
         analysis.priority = priority  # type: ignore[assignment]
@@ -125,6 +141,13 @@ class TriageService:
             tz_name=tz_name,
         )
 
+    def _draft_context(self, draft: DraftRecord) -> tuple[EmailMessage | None, str, float]:
+        """Look up the original email label/confidence for a draft decision."""
+        email = self.store.get_email(draft.email_id) if self.store is not None else None
+        label = email.label if email is not None and email.label else "FYI"
+        confidence = float(email.confidence) if email is not None and email.confidence is not None else 0.0
+        return email, label, confidence
+
     async def _process_one(self, email: EmailMessage, now: datetime) -> tuple[EmailMessage, DraftRecord | None]:
         analysis = await self.engine.analyze(email, now=now, tz_name=self.settings.timezone)
         analysis, routine, needs_human = self._finalize(email, analysis)
@@ -143,8 +166,19 @@ class TriageService:
                 reply_context = ReplyContext(
                     owner_name=self.settings.owner_name, timezone=self.settings.timezone
                 )
-            draft_content = await self.engine.draft_reply(email, analysis, reply_context)
-            if not draft_content.body.strip():
+            try:
+                draft_content = await self.engine.draft_reply(email, analysis, reply_context)
+            except LLMError as exc:
+                logger.warning("Draft generation failed for %s (%s); escalating to human review", email.id, exc)
+                routine = False
+                needs_human = True
+                analysis.routine = False
+                draft_content = None
+                if isinstance(exc, LLMOutputError):
+                    analysis.reason = "LLM draft output failed validation; escalated for human review."
+                else:
+                    analysis.reason = "Draft generation failed; escalated for human review."
+            if draft_content is not None and not draft_content.body.strip():
                 # Never create an empty draft; fall back to human review.
                 routine = False
                 needs_human = True
@@ -199,6 +233,34 @@ class TriageService:
             self.store.upsert_email(processed)
 
         saved = self.store.get_email(email.id) or processed
+        if analysis.needs_review:
+            action, outcome = "fallback_needs_review", "queued_for_review"
+        elif draft is not None:
+            action, outcome = "draft_created", "pending_approval"
+        elif needs_human:
+            action, outcome = "needs_human_review", "queued_for_review"
+        else:
+            action, outcome = "labeled", "no_reply_needed"
+        self.audit.record(
+            action=action,
+            input_hash=email_input_hash(email),
+            label=saved.label or analysis.label,
+            confidence=analysis.confidence,
+            outcome=outcome,
+            email_id=email.id,
+            draft_id=draft.id if draft is not None else None,
+            reason=analysis.reason,
+            actor="triage",
+            details={
+                "priority": saved.priority or "normal",
+                "needs_reply": bool(saved.needs_reply),
+                "routine": bool(saved.routine),
+                "needs_human": bool(saved.needs_human),
+                "needs_review": bool(analysis.needs_review),
+                "engine": self.engine.name,
+            },
+            at=now,
+        )
         return saved, draft
 
     # ------------------------------------------------------------------ run
@@ -287,6 +349,20 @@ class TriageService:
             ref_id=draft_id,
             at=now,
         )
+        _email, label, confidence = self._draft_context(updated)
+        self.audit.record(
+            action="draft_edited",
+            input_hash=draft_input_hash(updated),
+            label=label,
+            confidence=confidence,
+            outcome="pending_approval",
+            email_id=updated.email_id,
+            draft_id=draft_id,
+            reason="Draft edited before sending.",
+            actor="human",
+            details={"edited_by_user": True},
+            at=now,
+        )
         return updated
 
     async def approve_draft(self, draft_id: str) -> DraftRecord:
@@ -305,6 +381,8 @@ class TriageService:
             raise LookupError("The original email for this draft is no longer available.")
 
         now = self._now()
+        _email, label, confidence = self._draft_context(draft)
+        approval_hash = draft_input_hash(draft)
         try:
             provider_message_id = await self.gateway.send_draft(
                 draft_id=draft.provider_draft_id,
@@ -320,6 +398,19 @@ class TriageService:
                 "send_failed",
                 f"Could not send the draft to {_short(draft.to_name or draft.to_email, 32)}: {_short(str(exc), 90)}",
                 ref_id=draft_id,
+                at=now,
+            )
+            self.audit.record(
+                action="send_approved",
+                input_hash=approval_hash,
+                label=label,
+                confidence=confidence,
+                outcome="failed",
+                email_id=draft.email_id,
+                draft_id=draft_id,
+                reason=str(exc),
+                actor="human",
+                details={"error": str(exc)[:300]},
                 at=now,
             )
             raise
@@ -338,6 +429,22 @@ class TriageService:
             ref_id=draft_id,
             at=now,
         )
+        self.audit.record(
+            action="send_approved",
+            input_hash=approval_hash,
+            label=label,
+            confidence=confidence,
+            outcome="sent",
+            email_id=draft.email_id,
+            draft_id=draft_id,
+            reason="Human approved the draft; sent via the workspace gateway.",
+            actor="human",
+            details={
+                "provider_message_id": provider_message_id,
+                "edited_by_user": bool(draft.edited_by_user),
+            },
+            at=now,
+        )
         if updated is None:
             raise LookupError("Draft disappeared after sending.")
         return updated
@@ -349,19 +456,43 @@ class TriageService:
         if draft.status != "pending":
             raise DraftStateError(f"This draft is already {draft.status}.")
         now = self._now()
+        _email, label, confidence = self._draft_context(draft)
+        reject_hash = draft_input_hash(draft)
         updated = self.store.update_draft(draft_id, status="rejected", updated_at=now, error=None)
         if updated is None:
             raise LookupError("Draft not found.")
         # Rejected drafts should not linger in Gmail's drafts folder.
+        delete_error: str | None = None
         if draft.provider_draft_id:
             try:
                 await self.gateway.delete_draft(draft.provider_draft_id)
             except WorkspaceError as exc:
+                delete_error = str(exc)
                 logger.warning("Could not delete provider draft %s: %s", draft.provider_draft_id, exc)
         self.store.add_activity(
             "draft_rejected",
             f"Discarded the draft to {_short(draft.to_name or draft.to_email, 32)}: “{_short(draft.subject)}”.",
             ref_id=draft_id,
+            at=now,
+        )
+        self.audit.record(
+            action="send_rejected",
+            input_hash=reject_hash,
+            label=label,
+            confidence=confidence,
+            outcome="rejected",
+            email_id=draft.email_id,
+            draft_id=draft_id,
+            reason=(
+                "Human rejected the draft; provider draft deleted."
+                if delete_error is None
+                else f"Human rejected the draft; provider delete failed: {delete_error}"
+            ),
+            actor="human",
+            details={
+                "provider_draft_deleted": delete_error is None,
+                "delete_error": delete_error[:200] if delete_error else None,
+            },
             at=now,
         )
         return updated

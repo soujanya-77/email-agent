@@ -77,11 +77,14 @@ LATEST_MD_PATH = BENCH_DIR / "latest.md"
 
 
 def recent_weekdays(today: date, count: int = TEST_DAYS) -> list[date]:
-    """Return `count` consecutive weekdays ending on the latest weekday <= today."""
-    end = today
-    while end.weekday() >= 5:  # Saturday/Sunday -> back up to Friday
-        end -= timedelta(days=1)
-    return [end - timedelta(days=count - 1 - i) for i in range(count)]
+    """Return the `count` most recent weekdays on or before ``today``."""
+    days: list[date] = []
+    cursor = today
+    while len(days) < count:
+        if cursor.weekday() < 5:  # skip Saturday/Sunday anywhere in the window
+            days.append(cursor)
+        cursor -= timedelta(days=1)
+    return sorted(days)
 
 
 async def run_day(day: date, day_index: int, tz: ZoneInfo) -> dict[str, Any]:

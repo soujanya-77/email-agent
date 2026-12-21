@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +13,8 @@ from inboxpilot.gateway.mcp import (
     REQUIRED_CALENDAR_TOOLS,
     REQUIRED_GMAIL_TOOLS,
     McpWorkspaceGateway,
+    RetryableMCPError,
+    load_server_specs,
     probe_mcp_servers,
 )
 
@@ -123,3 +127,85 @@ async def test_probe_lists_tools_on_both_servers(settings):
     for tool in report["gmail"]["tools"]:
         assert tool["description"]
         assert "input_schema" in tool
+
+
+async def test_mcp_gateway_retries_transient_reads_only(settings):
+    fast = settings.with_overrides(
+        workspace_transport="mcp",
+        api_retry_attempts=3,
+        api_retry_base_delay=0.0,
+        api_retry_max_delay=0.0,
+        api_retry_jitter=0.0,
+    )
+    gateway = McpWorkspaceGateway(fast)
+
+    class _FakeConnection:
+        def __init__(self):
+            self.spec = SimpleNamespace(name="gmail")
+            self.calls: list[str] = []
+
+        async def call(self, logical_name, arguments):
+            self.calls.append(logical_name)
+            attempt = self.calls.count(logical_name)
+            if logical_name == "list_messages":
+                if attempt == 1:
+                    raise RetryableMCPError("gmail.list_messages failed: HTTP 503 unavailable")
+                return {"ok": True}
+            if logical_name == "apply_label":
+                raise WorkspaceError("gmail.apply_label failed: Unknown label: Nope")
+            if logical_name == "send_draft":
+                raise RetryableMCPError("gmail.send_draft failed: HTTP 503 after send")
+            return None
+
+    conn = _FakeConnection()
+    gateway._gmail = conn  # type: ignore[assignment]
+
+    assert await gateway._gmail_call("list_messages", {"limit": 1}) == {"ok": True}
+    assert conn.calls.count("list_messages") == 2
+
+    with pytest.raises(WorkspaceError, match="Unknown label"):
+        await gateway._gmail_call("apply_label", {"message_id": "m1", "label": "Nope"})
+    assert conn.calls.count("apply_label") == 1
+
+    with pytest.raises(RetryableMCPError, match="HTTP 503"):
+        await gateway._gmail_call("send_draft", {})
+    assert conn.calls.count("send_draft") == 1
+
+
+def test_mcp_specs_expand_env_refs_and_pass_oauth_env_without_inline_secrets(settings, tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_MCP_TOKEN", "super-secret-token-value")
+    config_path = tmp_path / "mcp_servers.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "gmail": {
+                    "command": "python",
+                    "args": ["-m", "custom_gmail_mcp", "--token", "${MY_MCP_TOKEN}"],
+                    "env": {"MY_SERVER_TOKEN": "${MY_MCP_TOKEN}", "STATIC": "1"},
+                },
+                "calendar": {"env": {"EXTRA_FLAG": "1"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    oauth_json = json.dumps({"refresh_token": "env-refresh-token", "client_id": "cid"})
+    configured = settings.with_overrides(
+        mcp_config_path=config_path,
+        google_oauth_token_json=oauth_json,
+    )
+    specs = load_server_specs(configured)
+
+    gmail = specs["gmail"]
+    assert gmail.command == "python"
+    assert gmail.args[-1] == "super-secret-token-value"
+    assert gmail.env["MY_SERVER_TOKEN"] == "super-secret-token-value"
+    assert gmail.env["STATIC"] == "1"
+    assert gmail.env["GOOGLE_OAUTH_TOKEN_JSON"] == oauth_json
+    assert specs["calendar"].env["EXTRA_FLAG"] == "1"
+    assert specs["calendar"].env["GOOGLE_OAUTH_TOKEN_JSON"] == oauth_json
+    # The config file holds only ${VAR} references, never the secret value.
+    assert "super-secret-token-value" not in config_path.read_text(encoding="utf-8")
+
+    monkeypatch.delenv("MY_MCP_TOKEN")
+    with pytest.raises(WorkspaceError, match="MY_MCP_TOKEN"):
+        load_server_specs(configured)

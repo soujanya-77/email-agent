@@ -11,9 +11,13 @@ htmlcov/
 
 # Local configuration and secrets
 .env
+.env.*
+!.env.example
 config/mcp_servers.json
 data/*
 !data/.gitkeep
+credentials*.json
+token*.json
 
 # Local runtime files
 *.log
